@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pilot import run
+from pilot import run, use_windows_trust_store
 
 
 PAGE = """<!doctype html><html lang="en"><meta charset="utf-8"><title>Jira synchronization</title>
@@ -59,6 +59,7 @@ def app(env, start_response):
 
 if __name__ == "__main__":
     from waitress import serve
+    use_windows_trust_store()
     origin = urlsplit(os.environ["ETRAIR_WIDGET_ORIGIN"])
     if origin.scheme != "https" or not origin.hostname or not os.environ["ETRAIR_GATEWAY_SECRET"]:
         raise ValueError("Configure the HTTPS widget origin and gateway credential")

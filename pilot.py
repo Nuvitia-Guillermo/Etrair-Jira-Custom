@@ -1,14 +1,29 @@
 """Synchronize one configured TEST sub-task with its standard-imported parents."""
 import argparse
+from base64 import b64encode
 import json
 import os
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-import requests
-
-
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+
+
+def use_windows_trust_store():
+    if os.name == "nt":
+        import truststore
+
+        truststore.inject_into_ssl()
+
+
+def utf8_basic_auth(username, password):
+    encoded = b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+
+    def authenticate(request):
+        request.headers["Authorization"] = f"Basic {encoded}"
+        return request
+
+    return authenticate
 
 
 def endpoint(value):
@@ -20,12 +35,14 @@ def endpoint(value):
 
 class Services:
     def __init__(self, cfg):
+        import requests
+
         self.jira_url = endpoint(cfg["jira_url"])
         self.cb_url = endpoint(cfg["cb_url"]) + "/api/v3"
         self.jira = requests.Session()
         self.cb = requests.Session()
         self.jira.auth = (os.environ["ETRAIR_JIRA_USER"], os.environ["ETRAIR_JIRA_TOKEN"])
-        self.cb.auth = (os.environ["ETRAIR_CB_USER"], os.environ["ETRAIR_CB_PASSWORD"])
+        self.cb.auth = utf8_basic_auth(os.environ["ETRAIR_CB_USER"], os.environ["ETRAIR_CB_PASSWORD"])
 
     def issue(self, key, fields):
         response = self.jira.get(self.jira_url + "/rest/api/3/issue/" + quote(str(key), safe=""),
@@ -103,7 +120,11 @@ class Services:
                 if (definition["valueModel"] != model
                         or definition.get("trackerItemField") != property_name
                         or (label and definition["name"].casefold() != label.casefold())):
-                    raise ValueError(f"Unexpected definition for field {field_id} in tracker {tracker}")
+                    raise ValueError(
+                        f"Unexpected definition for field {field_id} in tracker {tracker}: "
+                        f"{definition.get('name')!r}, valueModel={definition.get('valueModel')!r}, "
+                        f"trackerItemField={definition.get('trackerItemField')!r}"
+                    )
 
     def upload(self, item, attachment):
         source = str(int(attachment["id"]))
@@ -275,9 +296,31 @@ def run(config_path):
         return report
 
 
+def preflight(config_path):
+    cfg = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
+    api = Services(cfg)
+    api.verify_fields(cfg)
+    print("Codebeamer field definitions: OK")
+    issue = api.issue(cfg["issue"], ["project", "issuetype", "parent", "attachment"])
+    fields = issue["fields"]
+    if fields["project"]["key"] != cfg["project"] or not fields["issuetype"]["subtask"]:
+        raise ValueError("Selected issue is outside the configured sub-task scope")
+    return {
+        "issue": issue["key"],
+        "parent": (fields.get("parent") or {}).get("key"),
+        "attachments": [attachment["filename"] for attachment in fields["attachment"]],
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config")
-    report = run(parser.parse_args().config)
+    parser.add_argument("--preflight", action="store_true", help="Check Codebeamer fields and Jira issue without writes")
+    args = parser.parse_args()
+    use_windows_trust_store()
+    if args.preflight:
+        print(json.dumps(preflight(args.config), indent=2))
+        raise SystemExit(0)
+    report = run(args.config)
     print(json.dumps(report, indent=2))
     raise SystemExit(1 if "error" in report else 2 if report["warnings"] else 0)
