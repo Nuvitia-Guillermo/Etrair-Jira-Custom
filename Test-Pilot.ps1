@@ -1,3 +1,5 @@
+param([switch]$Sync)
+
 $ErrorActionPreference = 'Stop'
 $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 $pilot = Join-Path $PSScriptRoot 'pilot.py'
@@ -13,13 +15,22 @@ $values = @{
     ETRAIR_JIRA_USER = $jira.UserName
     ETRAIR_JIRA_TOKEN = $jira.GetNetworkCredential().Password
 }
+$pilotArguments = @($pilot, $config)
+if ($Sync) {
+    $pg = Get-Credential -UserName 'etrair_jira_pilot' -Message 'Local PostgreSQL pilot password'
+    if (-not $pg) { throw 'The PostgreSQL pilot password is required.' }
+    $values['ETRAIR_PG_DSN'] = 'host=127.0.0.1 port=5432 dbname=etrair_jira_pilot user=etrair_jira_pilot connect_timeout=10'
+    $values['PGPASSWORD'] = $pg.GetNetworkCredential().Password
+} else {
+    $pilotArguments += '--preflight'
+}
 $previous = @{}
 try {
     foreach ($name in $values.Keys) {
         $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
         [Environment]::SetEnvironmentVariable($name, $values[$name], 'Process')
     }
-    & $python $pilot $config --preflight
+    & $python @pilotArguments
     $result = $LASTEXITCODE
 } finally {
     foreach ($name in $previous.Keys) {
