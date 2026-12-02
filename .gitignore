@@ -1,6 +1,8 @@
 .env
 .env.*
 pilot.local.json
+pilot.credentials.local.json
+pilot.credentials.local.json.*.tmp
 .venv/
 __pycache__/
 *.py[cod]

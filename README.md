@@ -14,9 +14,11 @@ The pilot reconciles one configured Jira Cloud sub-task against Codebeamer. It r
 
 The pilot checks the configured field definitions against the target Codebeamer instance before writing items. Confirm tracker IDs against the intended TEST project even when the field definitions match.
 
-On Windows, the CLI and widget use the Windows certificate store. Run `& .\Test-Pilot.ps1` from the pilot directory to check the field definitions and read the Jira issue without writing to any service. It prompts for both API credentials and expects the virtual environment under `.venv`.
+On Windows, the CLI and widget use the Windows certificate store. Run `& .\Test-Pilot.ps1` from the pilot directory to check the field definitions and read the Jira issue without writing to any service. The launcher expects the virtual environment under `.venv`.
 
-Run `& .\Test-Pilot.ps1 -Sync` after the preflight to reconcile the configured TEST issue. The launcher additionally prompts for the PostgreSQL password and targets the local `etrair_jira_pilot` database on port 5432 as role `etrair_jira_pilot`. Use the direct Python command above for other database settings.
+Run `& .\Test-Pilot.ps1 -SaveCredentials` on the pilot VM to enter the Codebeamer login, Jira email and API token, and PostgreSQL pilot password. This creates the Git-ignored `pilot.credentials.local.json` with passwords and token encrypted using Windows DPAPI. Only the same Windows account on the same VM can use the file. Repeat the command to rotate credentials. Without this file, the launcher prompts for the credentials required for the selected operation.
+
+Run `& .\Test-Pilot.ps1 -Sync` after the preflight to reconcile the configured TEST issue. The launcher targets the local `etrair_jira_pilot` database on port 5432 as role `etrair_jira_pilot`. Use the direct Python command above for other database settings.
 
 The pilot web panel runs with `python pilot_widget.py` and listens on loopback. Set `ETRAIR_PILOT_CONFIG` to the local JSON path, `ETRAIR_WIDGET_ORIGIN` to the externally visible HTTPS origin, and `ETRAIR_GATEWAY_SECRET` to the credential shared with the internal gateway. Expose both widget routes through a gateway that enforces the Codebeamer page's project access, strips any client-supplied gateway header, and injects its own `X-Etrair-Gateway` header. The TEST CLI can exercise the same sync before the gateway is configured.
 
