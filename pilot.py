@@ -117,7 +117,8 @@ class Services:
         for tracker, fields in expected.items():
             for field_id, (model, property_name, label) in fields.items():
                 definition = self.call("GET", f"/trackers/{tracker}/fields/{field_id}")
-                if (definition["valueModel"] != model
+                valid_models = (model, "ChoiceFieldValue<TrackerItemReference>") if property_name == "subjects" else (model,)
+                if (definition.get("valueModel") not in valid_models
                         or definition.get("trackerItemField") != property_name
                         or (label and definition["name"].casefold() != label.casefold())):
                     raise ValueError(

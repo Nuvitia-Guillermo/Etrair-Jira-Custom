@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import Mock
 
-from pilot import sync
+from pilot import Services, sync
 from pilot_widget import app
 
 
@@ -74,6 +75,25 @@ class Fixture:
 
 
 class PilotTests(unittest.TestCase):
+    def test_field_metadata_with_typed_tracker_item_references(self):
+        definitions = {
+            25: {"name": "Jira ID", "valueModel": "IntegerFieldValue"},
+            26: {"name": "Jira ID", "valueModel": "IntegerFieldValue"},
+            27: {"name": "Jira ID", "valueModel": "IntegerFieldValue"},
+            28: {"name": "Jira Key", "valueModel": "UrlFieldValue"},
+            29: {"name": "Text", "valueModel": "TextFieldValue"},
+            3: {"name": "Summary", "valueModel": "TextFieldValue", "trackerItemField": "name"},
+            17: {"name": "Epic", "valueModel": "ChoiceFieldValue<TrackerItemReference>",
+                 "trackerItemField": "subjects"},
+        }
+        api = Mock()
+        api.call.side_effect = lambda method, path: definitions[int(path.rsplit("/", 1)[-1])]
+        Services.verify_fields(api, CFG)
+
+        definitions[17]["valueModel"] = "ChoiceFieldValue<UserReference>"
+        with self.assertRaisesRegex(ValueError, "field 17 in tracker 2"):
+            Services.verify_fields(api, CFG)
+
     def setUp(self):
         self.api = Fixture()
 
