@@ -8,4 +8,6 @@ The first write run created the expected sub-task. Codebeamer returned HTTP 429 
 
 Run 2 reused the target item and uploaded the attachment. The parent lookup returned HTTP 400 for a cbQL query that used an unqualified item sort field.
 
-Run 3 used the documented `ORDER BY item.id ASC` syntax, reused the target item, updated both hierarchy links and reported no warnings. The report contained no additional attachment import. The remaining checks are a repeat run with no writes, verification of the two link targets in Codebeamer and comparison of the downloaded workbook with the Jira original.
+Run 3 used the documented `ORDER BY item.id ASC` syntax, reused the target item, updated both hierarchy links and reported no warnings. The report contained no additional attachment import.
+
+Run 4 repeated the sync without source edits. It returned the same target item with empty changes and warnings. Verification of the two link targets in Codebeamer and comparison of the downloaded workbook with the Jira original remain pending.
