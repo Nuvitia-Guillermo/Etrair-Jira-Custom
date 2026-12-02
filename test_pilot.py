@@ -87,7 +87,7 @@ class PilotTests(unittest.TestCase):
         ]})
         self.assertEqual(api.lookup(1, 25, "10")["id"], 5)
         api.call.assert_called_once_with("GET", "/items/query", params={
-            "page": 1, "pageSize": 100, "queryString": "tracker.id IN (1) ORDER BY id ASC",
+            "page": 1, "pageSize": 100, "queryString": "tracker.id IN (1) ORDER BY item.id ASC",
         })
 
     def test_resumes_previously_reported_item(self):

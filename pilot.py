@@ -98,7 +98,7 @@ class Services:
 
     def lookup(self, tracker, field_id, jira_id):
         matches = []
-        query = f"tracker.id IN ({int(tracker)}) ORDER BY id ASC"
+        query = f"tracker.id IN ({int(tracker)}) ORDER BY item.id ASC"
         for item in self.pages("/items/query", "items", queryString=query):
             if self.matches_identity(item, tracker, field_id, jira_id):
                 matches.append(item)
