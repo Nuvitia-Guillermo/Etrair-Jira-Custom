@@ -10,4 +10,6 @@ Run 2 reused the target item and uploaded the attachment. The parent lookup retu
 
 Run 3 used the documented `ORDER BY item.id ASC` syntax, reused the target item, updated both hierarchy links and reported no warnings. The report contained no additional attachment import.
 
-Run 4 repeated the sync without source edits. It returned the same target item with empty changes and warnings. The operator followed both links in Codebeamer and confirmed the expected Sub-task → Task → Epic chain. Comparison of the downloaded workbook with the Jira original remains pending.
+Run 4 repeated the sync without source edits. It returned the same target item with empty changes and warnings. The operator followed both links in Codebeamer and confirmed the expected Sub-task → Task → Epic chain. Codebeamer showed one attachment. Both workbook downloads were 13,307 bytes, matched byte for byte, and had identical SHA-256 digests.
+
+The first end-to-end TEST pilot passed, including sub-task creation, both persisted hierarchy links, attachment integrity and a repeat run with no writes.
