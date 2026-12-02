@@ -6,4 +6,6 @@ The live field metadata includes `ChoiceFieldValue<TrackerItemReference>` for th
 
 The first write run created the expected sub-task. Codebeamer returned HTTP 429 during parent lookup and attachment listing, leaving those parts pending. The follow-up replaces per-item scans with paginated Codebeamer queries and resumes from the saved run record after verifying the item's Jira ID and tracker. Rate-limited reads have bounded retries.
 
-The resumed run reused the target item and uploaded the attachment. The parent lookup returned HTTP 400 for a cbQL query that used an unqualified item sort field. The pilot now uses the documented `ORDER BY item.id ASC` syntax. Both links and a repeat run without duplicates remain to be verified on TEST.
+Run 2 reused the target item and uploaded the attachment. The parent lookup returned HTTP 400 for a cbQL query that used an unqualified item sort field.
+
+Run 3 used the documented `ORDER BY item.id ASC` syntax, reused the target item, updated both hierarchy links and reported no warnings. The report contained no additional attachment import. The remaining checks are a repeat run with no writes, verification of the two link targets in Codebeamer and comparison of the downloaded workbook with the Jira original.
