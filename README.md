@@ -12,6 +12,8 @@ The pilot reconciles one configured Jira Cloud sub-task against Codebeamer. It r
 4. Provide `ETRAIR_JIRA_USER`, `ETRAIR_JIRA_TOKEN`, `ETRAIR_CB_USER`, `ETRAIR_CB_PASSWORD` and `ETRAIR_PG_DSN` via the TEST service environment. Use the approved Jira Admin service account and keep credentials outside the repository.
 5. Run `python pilot.py pilot.local.json`. Compare the item IDs, both references, attachment content and run reports after two consecutive runs. Exit code 0 indicates success, 2 indicates warnings, and 1 indicates an item sync error.
 
+The pilot checks the configured field definitions against the target Codebeamer instance before writing items. Confirm tracker IDs against the intended TEST project even when the field definitions match.
+
 The pilot web panel runs with `python pilot_widget.py` and listens on loopback. Set `ETRAIR_PILOT_CONFIG` to the local JSON path, `ETRAIR_WIDGET_ORIGIN` to the externally visible HTTPS origin, and `ETRAIR_GATEWAY_SECRET` to the credential shared with the internal gateway. Expose both widget routes through a gateway that enforces the Codebeamer page's project access, strips any client-supplied gateway header, and injects its own `X-Etrair-Gateway` header. The TEST CLI can exercise the same sync before the gateway is configured.
 
 The pilot caps individual attachments at 25 MiB. A filename collision with an unregistered Codebeamer attachment generates a warning for manual review. This includes an interrupted upload where Codebeamer saved the file before PostgreSQL recorded its ID.

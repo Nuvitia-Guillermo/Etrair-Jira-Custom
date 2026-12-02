@@ -83,6 +83,28 @@ class Services:
             raise ValueError(f"Multiple Codebeamer items match Jira ID {jira_id}")
         return matches[0] if matches else None
 
+    def verify_fields(self, cfg):
+        expected = {}
+        for role in ("epic", "task", "subtask"):
+            tracker = cfg["trackers"][role]
+            expected[tracker] = {
+                cfg["jira_id_fields"][role]: ("IntegerFieldValue", None, "Jira ID"),
+            }
+            if role != "epic":
+                expected[tracker][cfg["subject_field"]] = ("ChoiceFieldValue", "subjects", None)
+        subtask = expected[cfg["trackers"]["subtask"]]
+        subtask[cfg["key_field"]] = ("UrlFieldValue", None, "Jira Key")
+        subtask[cfg["summary_field"]] = ("TextFieldValue", "name", None)
+        for field_id in cfg.get("text_fields", {}).values():
+            subtask[field_id] = ("TextFieldValue", None, None)
+        for tracker, fields in expected.items():
+            for field_id, (model, property_name, label) in fields.items():
+                definition = self.call("GET", f"/trackers/{tracker}/fields/{field_id}")
+                if (definition["valueModel"] != model
+                        or definition.get("trackerItemField") != property_name
+                        or (label and definition["name"].casefold() != label.casefold())):
+                    raise ValueError(f"Unexpected definition for field {field_id} in tracker {tracker}")
+
     def upload(self, item, attachment):
         source = str(int(attachment["id"]))
         size = attachment["size"]
@@ -245,6 +267,7 @@ def run(config_path):
     with project_state(scope) as state:
         report = {"run_id": state.begin(), "changes": [], "warnings": []}
         try:
+            api.verify_fields(cfg)
             sync(cfg, api, state, report)
         except Exception as exc:
             report["error"] = str(exc)
