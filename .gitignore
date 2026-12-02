@@ -3,6 +3,7 @@
 pilot.local.json
 pilot.credentials.local.json
 pilot.credentials.local.json.*.tmp
+reports/
 .venv/
 __pycache__/
 *.py[cod]

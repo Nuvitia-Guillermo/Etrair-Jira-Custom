@@ -20,6 +20,10 @@ Run `& .\Test-Pilot.ps1 -SaveCredentials` on the pilot VM to enter the Codebeame
 
 Run `& .\Test-Pilot.ps1 -Sync` after the preflight to reconcile the configured TEST issue. The launcher targets the local `etrair_jira_pilot` database on port 5432 as role `etrair_jira_pilot`. Use the direct Python command above for other database settings.
 
+For a project-wide TEST run, double-click `Run Full Sync.cmd` or run `& .\Test-Pilot.ps1 -FullSync`. Confirm that `pilot.local.json` contains the intended TEST project and trackers before launching. The run discovers all visible Jira sub-tasks in the configured project, reconciles existing standard-imported Task links, and synchronizes sub-task identity, summary, configured text fields, hierarchy and attachments. It saves a full JSON report to `reports\full-sync-<run-id>.json`. A run can take several minutes because Codebeamer requests are paced. A process that already holds the project's database lock prevents a second run.
+
+The project-wide TEST run has the same field mappings and attachment limit as the pilot. Jira issue lifecycle status handling, the project mapping editor and scheduling are separate increments.
+
 The pilot web panel runs with `python pilot_widget.py` and listens on loopback. Set `ETRAIR_PILOT_CONFIG` to the local JSON path, `ETRAIR_WIDGET_ORIGIN` to the externally visible HTTPS origin, and `ETRAIR_GATEWAY_SECRET` to the credential shared with the internal gateway. Expose both widget routes through a gateway that enforces the Codebeamer page's project access, strips any client-supplied gateway header, and injects its own `X-Etrair-Gateway` header. The TEST CLI can exercise the same sync before the gateway is configured.
 
 The pilot caps individual attachments at 25 MiB. A filename collision with an unregistered Codebeamer attachment generates a warning for manual review. This includes an interrupted upload where Codebeamer saved the file before PostgreSQL recorded its ID.

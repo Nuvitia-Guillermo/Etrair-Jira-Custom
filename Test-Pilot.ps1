@@ -2,6 +2,8 @@
 param(
     [Parameter(ParameterSetName = 'Run')]
     [switch]$Sync,
+    [Parameter(Mandatory, ParameterSetName = 'Full')]
+    [switch]$FullSync,
     [Parameter(Mandatory, ParameterSetName = 'Save')]
     [switch]$SaveCredentials
 )
@@ -22,7 +24,7 @@ if ($SaveCredentials -or -not (Test-Path -LiteralPath $credentialFile)) {
     if (-not $cb -or -not $cb.Password.Length -or -not $jira -or -not $jira.Password.Length) {
         throw 'Both API credentials are required.'
     }
-    if ($SaveCredentials -or $Sync) {
+    if ($SaveCredentials -or $Sync -or $FullSync) {
         $pg = Get-Credential -UserName $pgRole -Message 'Local PostgreSQL pilot password'
         if (-not $pg -or -not $pg.Password.Length -or $pg.UserName -cne $pgRole) {
             throw "Enter the password for the PostgreSQL role $pgRole."
@@ -33,7 +35,7 @@ if ($SaveCredentials -or -not (Test-Path -LiteralPath $credentialFile)) {
         $stored = Get-Content -Raw -LiteralPath $credentialFile | ConvertFrom-Json
         $cb = [pscredential]::new($stored.codebeamer.username, (ConvertTo-SecureString $stored.codebeamer.password))
         $jira = [pscredential]::new($stored.jira.username, (ConvertTo-SecureString $stored.jira.token))
-        if ($Sync) {
+        if ($Sync -or $FullSync) {
             if ($stored.postgresql.username -cne $pgRole) { throw 'Unexpected PostgreSQL role.' }
             $pg = [pscredential]::new($pgRole, (ConvertTo-SecureString $stored.postgresql.password))
         }
@@ -70,12 +72,13 @@ $values = @{
     ETRAIR_JIRA_TOKEN = $jira.GetNetworkCredential().Password
 }
 $pilotArguments = @($pilot, $config)
-if ($Sync) {
+if ($Sync -or $FullSync) {
     $values['ETRAIR_PG_DSN'] = 'host=127.0.0.1 port=5432 dbname=etrair_jira_pilot user=etrair_jira_pilot connect_timeout=10'
     $values['PGPASSWORD'] = $pg.GetNetworkCredential().Password
 } else {
     $pilotArguments += '--preflight'
 }
+if ($FullSync) { $pilotArguments += '--full' }
 $previous = @{}
 try {
     foreach ($name in $values.Keys) {

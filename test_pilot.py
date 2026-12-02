@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock, call, patch
 
-from pilot import Services, sync
+from pilot import Services, sync, sync_project
 from pilot_widget import app
 
 
@@ -29,6 +29,9 @@ class Fixture:
         if key == "TEST-3":
             return self.child
         return {"fields": {"project": {"key": "TEST"}, "parent": {"id": self.epic_id}}}
+
+    def task_parent(self, task_id):
+        return self.issue(task_id, ["parent", "project"])["fields"]
 
     def lookup(self, tracker, fid, issue):
         item = {(1, "10"): 11, (2, "20"): 12, (3, "30"): 13}.get((tracker, str(issue)))
@@ -81,6 +84,7 @@ class Fixture:
 class PilotTests(unittest.TestCase):
     def test_tracker_lookup_uses_bulk_item_queries(self):
         api = Services.__new__(Services)
+        api.item_indexes = {}
         api.call = Mock(return_value={"page": 1, "total": 2, "items": [
             {"id": 4, "tracker": {"id": 1}},
             {"id": 5, "tracker": {"id": 1}, "customFields": [{"fieldId": 25, "value": 10}]},
@@ -104,6 +108,7 @@ class PilotTests(unittest.TestCase):
         success.json.return_value = {}
         api = Services.__new__(Services)
         api.cb_url = "https://cb.example.org/api/v3"
+        api.cb_request_interval = 0
         api.cb = Mock()
         api.cb.request.side_effect = [limited, success]
         with patch("pilot.sleep") as wait:
@@ -115,6 +120,43 @@ class PilotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "429"):
             api.call("POST", "/items/5/attachments")
         self.assertEqual(api.cb.request.call_count, 1)
+
+    def test_project_run_reuses_pilot_item_and_reports_individual_errors(self):
+        self.execute()
+        self.api.writes.clear()
+        self.api.known_item = Mock(return_value=13)
+        task = {"id": "20", "key": "TEST-2", "fields": {"issuetype": {"subtask": False}}}
+        invalid = {"id": "33", "key": "TEST-4", "fields": {"project": {"key": "TEST"},
+                    "issuetype": {"subtask": True}, "text1": {"unexpected": True}}}
+        self.api.project_issues = Mock(return_value=[task, self.api.child, invalid])
+        self.api.item_indexes = {2: {"20": self.api.items[12]}}
+        self.api.prepare_indexes = Mock()
+        self.api.begin = Mock(side_effect=[2, 3])
+        self.api.finish = Mock()
+        report = {"run_id": 1, "changes": [], "warnings": []}
+
+        sync_project(CFG, self.api, self.api, report)
+
+        self.assertEqual(report["discovered"], {"subtasks": 2, "standard_imported_tasks": 1})
+        self.assertEqual(report["summary"], {"processed": 2, "changed": 0, "with_warnings": 0, "failed": 1})
+        self.assertEqual(report["items"][0]["cb_item"], 13)
+        self.assertIn("requires a text value", report["items"][1]["error"])
+        self.assertFalse(self.api.writes)
+        self.assertEqual(self.api.finish.call_count, 2)
+
+    def test_project_discovery_reads_all_jira_pages(self):
+        api = Services.__new__(Services)
+        api.jira_url = "https://jira.example.org"
+        api.jira = Mock()
+        fields = {"project": {"key": "TEST"}}
+        first = Mock(status_code=200)
+        first.json.return_value = {"issues": [{"id": "1", "fields": fields}],
+                                   "nextPageToken": "next", "isLast": False}
+        second = Mock(status_code=200)
+        second.json.return_value = {"issues": [{"id": "2", "fields": fields}], "isLast": True}
+        api.jira.post.side_effect = [first, second]
+        self.assertEqual([issue["id"] for issue in api.project_issues(CFG)], ["1", "2"])
+        self.assertEqual(api.jira.post.call_args.kwargs["json"]["nextPageToken"], "next")
 
     def test_field_metadata_with_typed_tracker_item_references(self):
         definitions = {

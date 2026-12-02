@@ -1,10 +1,12 @@
-"""Synchronize one configured TEST sub-task with its standard-imported parents."""
+"""Synchronize Jira sub-tasks with their standard-imported Codebeamer parents."""
 import argparse
 from base64 import b64encode
 import json
 import os
 from pathlib import Path
-from time import sleep
+import re
+import sys
+from time import monotonic, sleep
 from urllib.parse import quote, urlsplit
 
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
@@ -44,6 +46,10 @@ class Services:
         self.cb = requests.Session()
         self.jira.auth = (os.environ["ETRAIR_JIRA_USER"], os.environ["ETRAIR_JIRA_TOKEN"])
         self.cb.auth = utf8_basic_auth(os.environ["ETRAIR_CB_USER"], os.environ["ETRAIR_CB_PASSWORD"])
+        self.cb_request_interval = 0
+        self.next_cb_request = 0
+        self.item_indexes = {}
+        self.task_fields = {}
 
     def issue(self, key, fields):
         response = self.jira.get(self.jira_url + "/rest/api/3/issue/" + quote(str(key), safe=""),
@@ -51,6 +57,38 @@ class Services:
                                  allow_redirects=False)
         self.require_success(response)
         return response.json()
+
+    def project_issues(self, cfg):
+        project = cfg["project"]
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", project):
+            raise ValueError("Invalid Jira project key for a project-wide search")
+        query = {
+            "jql": f'project = "{project}" ORDER BY key ASC',
+            "fields": ["project", "issuetype", "parent", "summary", "attachment", *cfg.get("text_fields", {})],
+            "maxResults": 50,
+        }
+        issues = {}
+        tokens = set()
+        while True:
+            response = self.jira.post(self.jira_url + "/rest/api/3/search/jql", json=query,
+                                      timeout=(10, 60), allow_redirects=False)
+            self.require_success(response)
+            page = response.json()
+            for issue in page["issues"]:
+                identity = int(issue["id"])
+                fields = issue["fields"]
+                if identity in issues or fields["project"]["key"] != project:
+                    raise ValueError("Jira search returned a duplicate or out-of-scope issue")
+                issues[identity] = issue
+            token = page.get("nextPageToken")
+            if not token:
+                if page.get("isLast") is False:
+                    raise ValueError("Jira search ended before the last page")
+                return list(issues.values())
+            if token in tokens or page.get("isLast") is True:
+                raise ValueError("Jira search returned inconsistent pagination")
+            tokens.add(token)
+            query["nextPageToken"] = token
 
     @staticmethod
     def require_success(response):
@@ -60,6 +98,11 @@ class Services:
 
     def call(self, method, path, **kwargs):
         for attempt in range(3):
+            if self.cb_request_interval:
+                delay = self.next_cb_request - monotonic()
+                if delay > 0:
+                    sleep(delay)
+                self.next_cb_request = monotonic() + self.cb_request_interval
             response = self.cb.request(method, self.cb_url + path, timeout=(10, 120),
                                        allow_redirects=False, **kwargs)
             if response.status_code != 429 or method != "GET" or attempt == 2:
@@ -97,14 +140,39 @@ class Services:
             page += 1
 
     def lookup(self, tracker, field_id, jira_id):
+        if tracker in self.item_indexes:
+            return self.item_indexes[tracker].get(str(jira_id))
         matches = []
-        query = f"tracker.id IN ({int(tracker)}) ORDER BY item.id ASC"
-        for item in self.pages("/items/query", "items", queryString=query):
+        for item in self.tracker_items(tracker):
             if self.matches_identity(item, tracker, field_id, jira_id):
                 matches.append(item)
         if len(matches) > 1:
             raise ValueError(f"Multiple Codebeamer items match Jira ID {jira_id}")
         return matches[0] if matches else None
+
+    def tracker_items(self, tracker):
+        query = f"tracker.id IN ({int(tracker)}) ORDER BY item.id ASC"
+        return self.pages("/items/query", "items", queryString=query)
+
+    def prepare_indexes(self, cfg):
+        for role, tracker in cfg["trackers"].items():
+            field_id = cfg["jira_id_fields"][role]
+            index = {}
+            for item in self.tracker_items(tracker):
+                if item["tracker"]["id"] != tracker:
+                    raise ValueError("Unexpected tracker membership during project inventory")
+                for field in item.get("customFields") or []:
+                    if field["fieldId"] == field_id and field.get("value") is not None:
+                        identity = str(field["value"])
+                        if identity in index:
+                            raise ValueError(f"Multiple items in tracker {tracker} match Jira ID {identity}")
+                        index[identity] = item
+            self.item_indexes[tracker] = index
+
+    def task_parent(self, task_id):
+        if task_id not in self.task_fields:
+            self.task_fields[task_id] = self.issue(task_id, ["parent", "project"])["fields"]
+        return self.task_fields[task_id]
 
     @staticmethod
     def matches_identity(item, tracker, field_id, jira_id):
@@ -178,19 +246,48 @@ def reconcile_subject(api, item, parent_id, cfg, report):
         return
     if len(current) > 1:
         raise ValueError("Multiple current subjects require review before replacing the managed link")
+    references = [{"id": x, "type": "TrackerItemReference"} for x in desired]
     api.call("PUT", f"/items/{item['id']}/fields", json={"fieldValues": [{
         "fieldId": cfg["subject_field"], "type": "ChoiceFieldValue",
-        "values": [{"id": x, "type": "TrackerItemReference"} for x in desired]}]})
+        "values": references}]})
+    item["subjects"] = references
     report["changes"].append(f"Updated parent link on {item['id']}")
 
 
-def reconcile_files(api, state, item, attachments, report):
+def reconcile_task(api, task, task_id, cfg, report):
+    jira_task = api.task_parent(task_id)
+    if jira_task["project"]["key"] != cfg["project"] or "parent" not in jira_task:
+        report["warnings"].append(f"Task parent information unavailable for Jira ID {task_id}")
+        return
+    if jira_task["parent"] is None:
+        reconcile_subject(api, task, None, cfg, report)
+        return
+    epic_id = jira_task["parent"]["id"]
+    epic = api.lookup(cfg["trackers"]["epic"], cfg["jira_id_fields"]["epic"], epic_id)
+    if epic is None:
+        report["warnings"].append(f"Pending standard import of Jira Epic {epic_id}")
+        return
+    reconcile_subject(api, task, epic["id"], cfg, report)
+
+
+def reconcile_files(api, state, item, attachments, report, *, jira_key=None):
     if not isinstance(attachments, list):
         raise ValueError("Attachment inventory unavailable")
     sources = {str(int(a["id"])): a for a in attachments}
     if len(sources) != len(attachments):
         raise ValueError("Duplicate Jira attachment IDs in source inventory")
     owned = state.files(item)
+    if jira_key is not None and owned.keys() - sources.keys():
+        # Confirm removals against the issue endpoint before deleting any Codebeamer file.
+        current = api.issue(jira_key, ["attachment"])["fields"]["attachment"]
+        if not isinstance(current, list):
+            raise ValueError("Current Jira attachment inventory unavailable")
+        attachments = current
+        sources = {str(int(a["id"])): a for a in attachments}
+        if len(sources) != len(attachments):
+            raise ValueError("Duplicate Jira attachment IDs in current inventory")
+    if not sources and not owned:
+        return
     path = f"/items/{item}/attachments"
     existing = {v["id"]: v for v in api.pages(path, "attachments")}
     names = {v["name"] for v in existing.values()}
@@ -217,11 +314,12 @@ def reconcile_files(api, state, item, attachments, report):
             report["warnings"].append(f"Attachment {key} removal: {exc}")
 
 
-def sync(cfg, api, state, report):
+def sync(cfg, api, state, report, *, child=None, reconcile_task_link=True):
     trackers = cfg["trackers"]
     ids = cfg["jira_id_fields"]
     text_fields = cfg.get("text_fields", {})
-    child = api.issue(cfg["issue"], ["project", "issuetype", "parent", "summary", "attachment", *text_fields])
+    if child is None:
+        child = api.issue(cfg["issue"], ["project", "issuetype", "parent", "summary", "attachment", *text_fields])
     fields = child["fields"]
     if fields["project"]["key"] != cfg["project"] or not fields["issuetype"]["subtask"]:
         raise ValueError("Selected issue is outside the configured sub-task scope")
@@ -246,7 +344,11 @@ def sync(cfg, api, state, report):
     if item is None:
         item = api.call("POST", f"/trackers/{trackers['subtask']}/items",
                         json={"name": fields["summary"], "customFields": desired})
+        report["cb_item"] = item["id"]
         report["changes"].append(f"Created sub-task {item['id']}")
+        item = api.call("GET", f"/items/{item['id']}")
+        if not api.matches_identity(item, trackers["subtask"], ids["subtask"], issue_id):
+            raise ValueError(f"Created item {item['id']} does not expose the expected Jira ID")
     else:
         stored = {f["fieldId"]: f.get("value") for f in item.get("customFields", [])}
         changed = [f for f in desired if stored.get(f["fieldId"]) != f["value"]]
@@ -257,40 +359,67 @@ def sync(cfg, api, state, report):
             report["changes"].append(f"Updated fields on {item['id']}")
     report["cb_item"] = item["id"]
     try:
-        # Fetch the current item because the create response may only contain an ID.
-        current = api.call("GET", f"/items/{item['id']}")
         if "parent" not in fields:
             report["warnings"].append("Sub-task parent information unavailable")
         elif fields["parent"] is None:
-            reconcile_subject(api, current, None, cfg, report)
+            reconcile_subject(api, item, None, cfg, report)
         else:
             task_id = fields["parent"]["id"]
             task = api.lookup(trackers["task"], ids["task"], task_id)
             if task is None:
                 report["warnings"].append(f"Pending standard import of Jira Task {task_id}")
             else:
-                reconcile_subject(api, current, task["id"], cfg, report)
-                jira_task = api.issue(task_id, ["parent", "project"])["fields"]
-                if jira_task["project"]["key"] != cfg["project"] or "parent" not in jira_task:
-                    report["warnings"].append("Task parent information unavailable for this project")
-                elif jira_task["parent"] is None:
-                    reconcile_subject(api, task, None, cfg, report)
-                else:
-                    epic_id = jira_task["parent"]["id"]
-                    epic = api.lookup(trackers["epic"], ids["epic"], epic_id)
-                    if epic:
-                        reconcile_subject(api, task, epic["id"], cfg, report)
-                    else:
-                        report["warnings"].append(f"Pending standard import of Jira Epic {epic_id}")
+                reconcile_subject(api, item, task["id"], cfg, report)
+                if reconcile_task_link:
+                    reconcile_task(api, task, task_id, cfg, report)
     except Exception as exc:
         report["warnings"].append(f"Hierarchy: {exc}")
     try:
-        reconcile_files(api, state, item["id"], fields["attachment"], report)
+        reconcile_files(api, state, item["id"], fields["attachment"], report,
+                        jira_key=key if not reconcile_task_link else None)
     except Exception as exc:
         report["warnings"].append(f"Attachments: {exc}")
 
 
-def run(config_path):
+def sync_project(cfg, api, state, report):
+    issues = api.project_issues(cfg)
+    api.prepare_indexes(cfg)
+    subtasks = [issue for issue in issues if issue["fields"]["issuetype"]["subtask"]]
+    if not subtasks:
+        raise ValueError("Jira search returned no sub-tasks for the configured TEST project")
+    tasks = api.item_indexes[cfg["trackers"]["task"]]
+    linked_tasks = [issue for issue in issues if str(issue["id"]) in tasks
+                    and not issue["fields"]["issuetype"]["subtask"]]
+    # Search results can omit fields. Fetch Jira tasks by ID before changing their links.
+    report["discovered"] = {"subtasks": len(subtasks), "standard_imported_tasks": len(linked_tasks)}
+    print(f"Checking {len(linked_tasks)} imported Task links and {len(subtasks)} sub-tasks",
+          file=sys.stderr, flush=True)
+    for issue in linked_tasks:
+        task_id = str(issue["id"])
+        try:
+            reconcile_task(api, tasks[task_id], task_id, cfg, report)
+        except Exception as exc:
+            report["warnings"].append(f"{issue['key']} hierarchy: {exc}")
+
+    report["items"] = []
+    for index, child in enumerate(subtasks, start=1):
+        print(f"[{index}/{len(subtasks)}] {child['key']}", file=sys.stderr, flush=True)
+        item_report = {"run_id": state.begin(), "project_run_id": report["run_id"], "changes": [], "warnings": []}
+        try:
+            sync(cfg, api, state, item_report, child=child, reconcile_task_link=False)
+        except Exception as exc:
+            item_report["error"] = str(exc)
+        state.finish(item_report["run_id"], item_report)
+        report["items"].append(item_report)
+    report["summary"] = {
+        "processed": len(report["items"]),
+        "changed": sum(bool(item["changes"]) for item in report["items"]),
+        "with_warnings": sum(bool(item["warnings"]) for item in report["items"]),
+        "failed": sum("error" in item for item in report["items"]),
+    }
+
+
+def run(config_path, *, full=False):
     from pilot_state import project_state
     cfg = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
     trackers = cfg["trackers"]
@@ -304,12 +433,18 @@ def run(config_path):
     if any(type(i) is not int or i <= 0 for i in cfg["jira_id_fields"].values()):
         raise ValueError("Configure positive integer Jira ID field IDs")
     api = Services(cfg)
+    if full:
+        api.cb_request_interval = 1.1
     scope = api.jira_url + "|" + cfg["project"] + "|" + api.cb_url
     with project_state(scope) as state:
         report = {"run_id": state.begin(), "changes": [], "warnings": []}
         try:
             api.verify_fields(cfg)
-            sync(cfg, api, state, report)
+            if full:
+                report.update(project=cfg["project"], mode="full")
+                sync_project(cfg, api, state, report)
+            else:
+                sync(cfg, api, state, report)
         except Exception as exc:
             report["error"] = str(exc)
         state.finish(report["run_id"], report)
@@ -335,12 +470,27 @@ def preflight(config_path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config")
-    parser.add_argument("--preflight", action="store_true", help="Check Codebeamer fields and Jira issue without writes")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--preflight", action="store_true", help="Check Codebeamer fields and Jira issue without writes")
+    modes.add_argument("--full", action="store_true", help="Sync all sub-tasks for the configured TEST project")
     args = parser.parse_args()
     use_windows_trust_store()
     if args.preflight:
         print(json.dumps(preflight(args.config), indent=2))
         raise SystemExit(0)
-    report = run(args.config)
+    report = run(args.config, full=args.full)
+    if args.full:
+        directory = Path(args.config).resolve().parent / "reports"
+        directory.mkdir(exist_ok=True)
+        path = directory / f"full-sync-{report['run_id']}.json"
+        path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"Run {report['run_id']} summary: {json.dumps(report.get('summary', {}))}")
+        print(f"Task link updates: {len(report['changes'])}; project warnings: {len(report['warnings'])}")
+        if "error" in report:
+            print(report["error"], file=sys.stderr)
+        print(f"Report: {path}")
+        summary = report.get("summary", {})
+        raise SystemExit(1 if "error" in report or summary.get("failed") else
+                         2 if report["warnings"] or summary.get("with_warnings") else 0)
     print(json.dumps(report, indent=2))
     raise SystemExit(1 if "error" in report else 2 if report["warnings"] else 0)
