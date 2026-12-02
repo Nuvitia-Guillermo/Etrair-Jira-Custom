@@ -1,0 +1,12 @@
+{
+  "jira_url": "https://example.atlassian.net",
+  "cb_url": "https://cb-test.example.org/cb",
+  "project": "DEMO",
+  "issue": "DEMO-3",
+  "trackers": {"epic": 101, "task": 102, "subtask": 103},
+  "jira_id_fields": {"epic": 10006, "task": 10004, "subtask": 15000},
+  "key_field": 15001,
+  "subject_field": 17,
+  "summary_field": 3,
+  "text_fields": {}
+}

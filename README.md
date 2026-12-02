@@ -2,9 +2,21 @@
 
 Repository for the Etrair Jira–Codebeamer customization.
 
-## Project status
+## TEST synchronization pilot
 
-The integration flow, API interactions, and widget behavior are still in analysis and design. Record and agree on those decisions before implementation begins. This repository currently contains project governance only; implementation scope has not been committed.
+The pilot reconciles one configured Jira Cloud sub-task against Codebeamer. It resolves the standard-imported Task and Epic by Jira ID, updates both hierarchy links, and synchronizes attachments independently. The [design decision](docs/decisions/0001-first-sync.md) records the first increment's scope.
+
+1. Install the service dependencies with `python -m pip install -r requirements.txt`.
+2. Apply [schema.sql](schema.sql) to the separate TEST PostgreSQL database using the database administrator's normal workflow.
+3. Copy [pilot.example.json](pilot.example.json) to `pilot.local.json`. Set the TEST URLs, Jira project and sub-task key, and the three tracker and field IDs. The `text_fields` object maps Jira text field IDs to Codebeamer custom text field IDs. The Task and Epic tracker items must already exist through standard import.
+4. Provide `ETRAIR_JIRA_USER`, `ETRAIR_JIRA_TOKEN`, `ETRAIR_CB_USER`, `ETRAIR_CB_PASSWORD` and `ETRAIR_PG_DSN` via the TEST service environment. Use the approved Jira Admin service account and keep credentials outside the repository.
+5. Run `python pilot.py pilot.local.json`. Compare the item IDs, both references, attachment content and run reports after two consecutive runs. Exit code 0 indicates success, 2 indicates warnings, and 1 indicates an item sync error.
+
+The pilot web panel runs with `python pilot_widget.py` and listens on loopback. Set `ETRAIR_PILOT_CONFIG` to the local JSON path, `ETRAIR_WIDGET_ORIGIN` to the externally visible HTTPS origin, and `ETRAIR_GATEWAY_SECRET` to the credential shared with the internal gateway. Expose both widget routes through a gateway that enforces the Codebeamer page's project access, strips any client-supplied gateway header, and injects its own `X-Etrair-Gateway` header. The TEST CLI can exercise the same sync before the gateway is configured.
+
+The pilot caps individual attachments at 25 MiB. A filename collision with an unregistered Codebeamer attachment generates a warning for manual review. This includes an interrupted upload where Codebeamer saved the file before PostgreSQL recorded its ID.
+
+Run the local fixture tests with `python -m unittest -v`.
 
 ## Development workflow
 
@@ -16,7 +28,3 @@ The integration flow, API interactions, and widget behavior are still in analysi
 6. Create a version tag when a release is ready.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for branch, commit, and version conventions. See [CHANGELOG.md](CHANGELOG.md) for release notes.
-
-## Current baseline
-
-No integration code or release has been created yet.
