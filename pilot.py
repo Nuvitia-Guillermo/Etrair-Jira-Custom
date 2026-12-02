@@ -4,6 +4,7 @@ from base64 import b64encode
 import json
 import os
 from pathlib import Path
+from time import sleep
 from urllib.parse import quote, urlsplit
 
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
@@ -58,16 +59,24 @@ class Services:
             raise ValueError(f"Unexpected HTTP response {response.status_code}")
 
     def call(self, method, path, **kwargs):
-        response = self.cb.request(method, self.cb_url + path, timeout=(10, 120),
-                                   allow_redirects=False, **kwargs)
+        for attempt in range(3):
+            response = self.cb.request(method, self.cb_url + path, timeout=(10, 120),
+                                       allow_redirects=False, **kwargs)
+            if response.status_code != 429 or method != "GET" or attempt == 2:
+                break
+            retry_after = response.headers.get("Retry-After")
+            delay = int(retry_after) if retry_after and retry_after.isascii() and retry_after.isdecimal() else 2 ** (attempt + 1)
+            if delay > 30:
+                break
+            sleep(max(1, delay))
         self.require_success(response)
         return response.json() if response.content else None
 
-    def pages(self, path, records):
+    def pages(self, path, records, **filters):
         seen = set()
         page = 1
         while True:
-            result = self.call("GET", path, params={"page": page, "pageSize": 100})
+            result = self.call("GET", path, params={"page": page, "pageSize": 100, **filters})
             if isinstance(result, list):
                 if page != 1:
                     raise ValueError("Inconsistent pagination")
@@ -89,16 +98,20 @@ class Services:
 
     def lookup(self, tracker, field_id, jira_id):
         matches = []
-        for ref in self.pages(f"/trackers/{tracker}/items", "itemRefs"):
-            item = self.call("GET", f"/items/{ref['id']}")
-            if item["tracker"]["id"] != tracker:
-                raise ValueError("Tracker membership changed during lookup")
-            if any(f["fieldId"] == field_id and str(f.get("value")) == str(jira_id)
-                   for f in item.get("customFields", [])):
+        query = f"tracker.id IN ({int(tracker)}) ORDER BY id ASC"
+        for item in self.pages("/items/query", "items", queryString=query):
+            if self.matches_identity(item, tracker, field_id, jira_id):
                 matches.append(item)
         if len(matches) > 1:
             raise ValueError(f"Multiple Codebeamer items match Jira ID {jira_id}")
         return matches[0] if matches else None
+
+    @staticmethod
+    def matches_identity(item, tracker, field_id, jira_id):
+        if item["tracker"]["id"] != tracker:
+            raise ValueError("Unexpected tracker membership during lookup")
+        return any(f["fieldId"] == field_id and str(f.get("value")) == str(jira_id)
+                   for f in item.get("customFields") or [])
 
     def verify_fields(self, cfg):
         expected = {}
@@ -223,7 +236,13 @@ def sync(cfg, api, state, report):
             raise ValueError(f"{source} requires a text value")
         desired.append(field(target, "TextFieldValue", value))
 
-    item = api.lookup(trackers["subtask"], ids["subtask"], issue_id)
+    known_id = state.known_item(key)
+    if known_id is None:
+        item = api.lookup(trackers["subtask"], ids["subtask"], issue_id)
+    else:
+        item = api.call("GET", f"/items/{known_id}")
+        if not api.matches_identity(item, trackers["subtask"], ids["subtask"], issue_id):
+            raise ValueError(f"Previously synchronized item {known_id} no longer matches Jira ID {issue_id}")
     if item is None:
         item = api.call("POST", f"/trackers/{trackers['subtask']}/items",
                         json={"name": fields["summary"], "customFields": desired})

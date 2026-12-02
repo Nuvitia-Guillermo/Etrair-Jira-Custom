@@ -29,6 +29,14 @@ class State:
         self.db.execute("UPDATE pilot_run SET finished=now(), report=%s::jsonb WHERE id=%s",
                         (json.dumps(report), run_id))
 
+    def known_item(self, jira_key):
+        row = self.db.execute(
+            "SELECT report->>'cb_item' FROM pilot_run WHERE scope=%s AND report->>'jira_key'=%s "
+            "AND report->>'cb_item' IS NOT NULL ORDER BY id DESC LIMIT 1",
+            (self.scope, jira_key),
+        ).fetchone()
+        return int(row[0]) if row else None
+
     def files(self, item):
         return dict(self.db.execute("SELECT jira_file, cb_file FROM pilot_attachment "
                                     "WHERE scope=%s AND item=%s AND removed IS NULL",

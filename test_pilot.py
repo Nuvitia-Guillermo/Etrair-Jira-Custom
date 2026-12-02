@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
 
 from pilot import Services, sync
 from pilot_widget import app
@@ -12,6 +12,7 @@ CFG = {"project": "TEST", "issue": "TEST-3", "trackers": {"epic": 1, "task": 2, 
 
 class Fixture:
     jira_url = "https://jira.example.org"
+    matches_identity = staticmethod(Services.matches_identity)
 
     def __init__(self):
         self.items = {11: {"id": 11}, 12: {"id": 12, "name": "Standard task"}}
@@ -35,7 +36,7 @@ class Fixture:
 
     def call(self, method, path, **kwargs):
         if method == "POST":
-            self.items[13] = {"id": 13, **kwargs["json"]}
+            self.items[13] = {"id": 13, "tracker": {"id": 3}, **kwargs["json"]}
             self.writes.append("create")
             return {"id": 13}
         index = int(path.split("/")[2])
@@ -64,6 +65,9 @@ class Fixture:
     def files(self, item):
         return self.registry.copy()
 
+    def known_item(self, key):
+        return None
+
     def pages(self, path, key):
         return self.attachments.values()
 
@@ -75,6 +79,43 @@ class Fixture:
 
 
 class PilotTests(unittest.TestCase):
+    def test_tracker_lookup_uses_bulk_item_queries(self):
+        api = Services.__new__(Services)
+        api.call = Mock(return_value={"page": 1, "total": 2, "items": [
+            {"id": 4, "tracker": {"id": 1}},
+            {"id": 5, "tracker": {"id": 1}, "customFields": [{"fieldId": 25, "value": 10}]},
+        ]})
+        self.assertEqual(api.lookup(1, 25, "10")["id"], 5)
+        api.call.assert_called_once_with("GET", "/items/query", params={
+            "page": 1, "pageSize": 100, "queryString": "tracker.id IN (1) ORDER BY id ASC",
+        })
+
+    def test_resumes_previously_reported_item(self):
+        self.execute()
+        self.api.known_item = Mock(return_value=13)
+        lookup = self.api.lookup
+        self.api.lookup = Mock(side_effect=lookup)
+        self.assertFalse(self.execute()["changes"])
+        self.assertNotIn(call(3, 27, 30), self.api.lookup.call_args_list)
+
+    def test_rate_limited_read_retries_without_replaying_writes(self):
+        limited = Mock(status_code=429, headers={"Retry-After": "3"})
+        success = Mock(status_code=200, content=b"{}")
+        success.json.return_value = {}
+        api = Services.__new__(Services)
+        api.cb_url = "https://cb.example.org/api/v3"
+        api.cb = Mock()
+        api.cb.request.side_effect = [limited, success]
+        with patch("pilot.sleep") as wait:
+            self.assertEqual(api.call("GET", "/items/5"), {})
+            wait.assert_called_once_with(3)
+
+        api.cb.request.reset_mock()
+        api.cb.request.side_effect = [limited, success]
+        with self.assertRaisesRegex(ValueError, "429"):
+            api.call("POST", "/items/5/attachments")
+        self.assertEqual(api.cb.request.call_count, 1)
+
     def test_field_metadata_with_typed_tracker_item_references(self):
         definitions = {
             25: {"name": "Jira ID", "valueModel": "IntegerFieldValue"},
