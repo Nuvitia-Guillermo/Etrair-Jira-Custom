@@ -1,6 +1,8 @@
 """Synchronize Jira sub-tasks with their standard-imported Codebeamer parents."""
 import argparse
 from base64 import b64encode
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,58 @@ from time import monotonic, sleep
 from urllib.parse import quote, urlsplit
 
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+
+
+class TimingLog:
+    def __init__(self, path=None):
+        self.path = path
+        self.stream = None
+        self.error = None
+
+    def __enter__(self):
+        if self.path is not None:
+            try:
+                self.path.parent.mkdir(exist_ok=True)
+                self.stream = self.path.open("w", encoding="utf-8")
+            except OSError:
+                self.error = "Unable to open the timing log"
+        return self
+
+    def __exit__(self, *exc):
+        if self.stream is not None:
+            try:
+                self.stream.close()
+            except OSError:
+                self.error = "Unable to close the timing log"
+
+    def write(self, phase, event, details):
+        if self.error is not None:
+            return
+        entry = {"timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                 "phase": phase, "event": event, **details}
+        try:
+            print(json.dumps(entry), file=self.stream, flush=True)
+        except OSError:
+            self.error = "Unable to write the timing log"
+
+    @contextmanager
+    def measure(self, phase, **details):
+        if self.stream is None or self.error is not None:
+            yield details
+            return
+        self.write(phase, "start", details)
+        started = monotonic()
+        try:
+            yield details
+        except BaseException as exc:
+            details["exception_type"] = type(exc).__name__
+            raise
+        finally:
+            details["elapsed_seconds"] = round(monotonic() - started, 6)
+            self.write(phase, "finish", details)
+
+
+NO_TIMING = TimingLog()
 
 
 def use_windows_trust_store():
@@ -37,6 +91,8 @@ def endpoint(value):
 
 
 class Services:
+    timing = NO_TIMING
+
     def __init__(self, cfg):
         import requests
 
@@ -52,9 +108,11 @@ class Services:
         self.task_fields = {}
 
     def issue(self, key, fields):
-        response = self.jira.get(self.jira_url + "/rest/api/3/issue/" + quote(str(key), safe=""),
-                                 params={"fields": ",".join(fields)}, timeout=(10, 60),
-                                 allow_redirects=False)
+        with self.timing.measure("jira.issue", method="GET") as timing:
+            response = self.jira.get(self.jira_url + "/rest/api/3/issue/" + quote(str(key), safe=""),
+                                     params={"fields": ",".join(fields)}, timeout=(10, 60),
+                                     allow_redirects=False)
+            timing["status"] = response.status_code
         self.require_success(response)
         return response.json()
 
@@ -70,8 +128,10 @@ class Services:
         issues = {}
         tokens = set()
         while True:
-            response = self.jira.post(self.jira_url + "/rest/api/3/search/jql", json=query,
-                                      timeout=(10, 60), allow_redirects=False)
+            with self.timing.measure("jira.search", method="POST") as timing:
+                response = self.jira.post(self.jira_url + "/rest/api/3/search/jql", json=query,
+                                          timeout=(10, 60), allow_redirects=False)
+                timing["status"] = response.status_code
             self.require_success(response)
             page = response.json()
             for issue in page["issues"]:
@@ -101,17 +161,22 @@ class Services:
             if self.cb_request_interval:
                 delay = self.next_cb_request - monotonic()
                 if delay > 0:
-                    sleep(delay)
-                self.next_cb_request = monotonic() + self.cb_request_interval
-            response = self.cb.request(method, self.cb_url + path, timeout=(10, 120),
-                                       allow_redirects=False, **kwargs)
+                    with self.timing.measure("codebeamer.pacing"):
+                        sleep(delay)
+            with self.timing.measure("codebeamer.request", method=method, attempt=attempt + 1) as timing:
+                if self.cb_request_interval:
+                    self.next_cb_request = monotonic() + self.cb_request_interval
+                response = self.cb.request(method, self.cb_url + path, timeout=(10, 120),
+                                           allow_redirects=False, **kwargs)
+                timing["status"] = response.status_code
             if response.status_code != 429 or method != "GET" or attempt == 2:
                 break
             retry_after = response.headers.get("Retry-After")
             delay = int(retry_after) if retry_after and retry_after.isascii() and retry_after.isdecimal() else 2 ** (attempt + 1)
             if delay > 30:
                 break
-            sleep(max(1, delay))
+            with self.timing.measure("codebeamer.retry_wait", status=429):
+                sleep(max(1, delay))
         self.require_success(response)
         return response.json() if response.content else None
 
@@ -216,15 +281,18 @@ class Services:
         filename = attachment["filename"]
         if not filename or any(c in filename for c in "/\\\r\n\x00"):
             raise ValueError("Invalid Jira attachment filename")
-        with self.jira.get(self.jira_url + "/rest/api/3/attachment/content/" + source,
-                           params={"redirect": "false"}, stream=True, timeout=(10, 120),
-                           allow_redirects=False) as response:
-            self.require_success(response)
-            content = bytearray()
-            for chunk in response.iter_content(chunk_size=65536):
-                if len(content) + len(chunk) > size:
-                    raise ValueError("Attachment response exceeds declared Jira size")
-                content.extend(chunk)
+        with self.timing.measure("jira.attachment_download", method="GET", expected_bytes=size) as timing:
+            with self.jira.get(self.jira_url + "/rest/api/3/attachment/content/" + source,
+                               params={"redirect": "false"}, stream=True, timeout=(10, 120),
+                               allow_redirects=False) as response:
+                timing["status"] = response.status_code
+                self.require_success(response)
+                content = bytearray()
+                for chunk in response.iter_content(chunk_size=65536):
+                    if len(content) + len(chunk) > size:
+                        raise ValueError("Attachment response exceeds declared Jira size")
+                    content.extend(chunk)
+                timing["received_bytes"] = len(content)
         if len(content) != size:
             raise ValueError("Attachment byte count does not match Jira metadata")
         files = {"attachments": (filename, bytes(content), attachment.get("mimeType") or "application/octet-stream")}
@@ -381,9 +449,11 @@ def sync(cfg, api, state, report, *, child=None, reconcile_task_link=True):
         report["warnings"].append(f"Attachments: {exc}")
 
 
-def sync_project(cfg, api, state, report):
-    issues = api.project_issues(cfg)
-    api.prepare_indexes(cfg)
+def sync_project(cfg, api, state, report, *, timing=NO_TIMING):
+    with timing.measure("project.jira_discovery"):
+        issues = api.project_issues(cfg)
+    with timing.measure("project.codebeamer_inventory"):
+        api.prepare_indexes(cfg)
     subtasks = [issue for issue in issues if issue["fields"]["issuetype"]["subtask"]]
     if not subtasks:
         raise ValueError("Jira search returned no sub-tasks for the configured TEST project")
@@ -394,22 +464,30 @@ def sync_project(cfg, api, state, report):
     report["discovered"] = {"subtasks": len(subtasks), "standard_imported_tasks": len(linked_tasks)}
     print(f"Checking {len(linked_tasks)} imported Task links and {len(subtasks)} sub-tasks",
           file=sys.stderr, flush=True)
-    for issue in linked_tasks:
-        task_id = str(issue["id"])
-        try:
-            reconcile_task(api, tasks[task_id], task_id, cfg, report)
-        except Exception as exc:
-            report["warnings"].append(f"{issue['key']} hierarchy: {exc}")
+    with timing.measure("project.task_links", task_count=len(linked_tasks)):
+        for issue in linked_tasks:
+            task_id = str(issue["id"])
+            try:
+                reconcile_task(api, tasks[task_id], task_id, cfg, report)
+            except Exception as exc:
+                report["warnings"].append(f"{issue['key']} hierarchy: {exc}")
 
     report["items"] = []
     for index, child in enumerate(subtasks, start=1):
-        print(f"[{index}/{len(subtasks)}] {child['key']}", file=sys.stderr, flush=True)
-        item_report = {"run_id": state.begin(), "project_run_id": report["run_id"], "changes": [], "warnings": []}
+        key = child["key"]
+        with timing.measure("subtask.console_progress", jira_key=key):
+            print(f"[{index}/{len(subtasks)}] {key}", file=sys.stderr, flush=True)
+        with timing.measure("subtask.db_begin", jira_key=key) as begin:
+            item_run_id = state.begin()
+            begin["item_run_id"] = item_run_id
+        item_report = {"run_id": item_run_id, "project_run_id": report["run_id"], "changes": [], "warnings": []}
         try:
-            sync(cfg, api, state, item_report, child=child, reconcile_task_link=False)
+            with timing.measure("subtask.sync", jira_key=key, item_run_id=item_run_id):
+                sync(cfg, api, state, item_report, child=child, reconcile_task_link=False)
         except Exception as exc:
             item_report["error"] = str(exc)
-        state.finish(item_report["run_id"], item_report)
+        with timing.measure("subtask.db_finish", jira_key=key, item_run_id=item_run_id):
+            state.finish(item_run_id, item_report)
         report["items"].append(item_report)
     report["summary"] = {
         "processed": len(report["items"]),
@@ -437,16 +515,30 @@ def run(config_path, *, full=False):
         api.cb_request_interval = 1.1
     scope = api.jira_url + "|" + cfg["project"] + "|" + api.cb_url
     with project_state(scope) as state:
+        started = monotonic()
         report = {"run_id": state.begin(), "changes": [], "warnings": []}
-        try:
-            api.verify_fields(cfg)
-            if full:
-                report.update(project=cfg["project"], mode="full")
-                sync_project(cfg, api, state, report)
-            else:
-                sync(cfg, api, state, report)
-        except Exception as exc:
-            report["error"] = str(exc)
+        timing_path = None
+        if full:
+            timing_path = Path(config_path).resolve().parent / "reports" / f"full-sync-{report['run_id']}.timings.jsonl"
+        with TimingLog(timing_path) as timing:
+            api.timing = timing
+            try:
+                if full:
+                    report.update(project=cfg["project"], mode="full")
+                with timing.measure("project.verify_fields"):
+                    api.verify_fields(cfg)
+                if full:
+                    sync_project(cfg, api, state, report, timing=timing)
+                else:
+                    sync(cfg, api, state, report)
+            except Exception as exc:
+                report["error"] = str(exc)
+        if full:
+            report["elapsed_seconds"] = round(monotonic() - started, 3)
+            if timing.stream is not None:
+                report["timing_log"] = timing_path.name
+            if timing.error is not None:
+                report["timing_log_error"] = timing.error
         state.finish(report["run_id"], report)
         return report
 
@@ -485,6 +577,11 @@ if __name__ == "__main__":
         path = directory / f"full-sync-{report['run_id']}.json"
         path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"Run {report['run_id']} summary: {json.dumps(report.get('summary', {}))}")
+        print(f"Elapsed: {report['elapsed_seconds']:.3f} s")
+        if "timing_log" in report:
+            print(f"Timing log: {directory / report['timing_log']}")
+        if "timing_log_error" in report:
+            print(report["timing_log_error"], file=sys.stderr)
         print(f"Task link updates: {len(report['changes'])}; project warnings: {len(report['warnings'])}")
         if "error" in report:
             print(report["error"], file=sys.stderr)

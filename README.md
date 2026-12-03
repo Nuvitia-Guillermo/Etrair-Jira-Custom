@@ -24,6 +24,8 @@ For a project-wide TEST run, double-click `Run Full Sync.cmd` or run `& .\Test-P
 
 The project-wide TEST run has the same field mappings and attachment limit as the pilot. Jira issue lifecycle status handling, the project mapping editor and scheduling are separate increments.
 
+Each full run also writes `reports\full-sync-<run-id>.timings.jsonl` as it progresses. The log records UTC start and finish events for console progress, PostgreSQL item records, and API operations. If the run appears stalled, inspect the last start event without a corresponding finish to see what the process was doing. The summary and JSON report include elapsed seconds.
+
 The pilot web panel runs with `python pilot_widget.py` and listens on loopback. Set `ETRAIR_PILOT_CONFIG` to the local JSON path, `ETRAIR_WIDGET_ORIGIN` to the externally visible HTTPS origin, and `ETRAIR_GATEWAY_SECRET` to the credential shared with the internal gateway. Expose both widget routes through a gateway that enforces the Codebeamer page's project access, strips any client-supplied gateway header, and injects its own `X-Etrair-Gateway` header. The TEST CLI can exercise the same sync before the gateway is configured.
 
 The pilot caps individual attachments at 25 MiB. A filename collision with an unregistered Codebeamer attachment generates a warning for manual review. This includes an interrupted upload where Codebeamer saved the file before PostgreSQL recorded its ID.

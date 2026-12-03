@@ -1,7 +1,10 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, call, patch
 
-from pilot import Services, sync, sync_project
+from pilot import Services, TimingLog, sync, sync_project
 from pilot_widget import app
 
 
@@ -135,7 +138,26 @@ class PilotTests(unittest.TestCase):
         self.api.finish = Mock()
         report = {"run_id": 1, "changes": [], "warnings": []}
 
-        sync_project(CFG, self.api, self.api, report)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "timings.jsonl"
+            with TimingLog(path) as timing:
+                sync_project(CFG, self.api, self.api, report, timing=timing)
+            events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+        boundary = [(e["phase"], e["event"], e["jira_key"]) for e in events
+                    if e["phase"] in ("subtask.db_finish", "subtask.console_progress", "subtask.db_begin")]
+        self.assertIn(("subtask.db_finish", "finish", "TEST-3"), boundary)
+        end_of_first = boundary.index(("subtask.db_finish", "finish", "TEST-3"))
+        self.assertEqual(boundary[end_of_first + 1:end_of_first + 5], [
+            ("subtask.console_progress", "start", "TEST-4"),
+            ("subtask.console_progress", "finish", "TEST-4"),
+            ("subtask.db_begin", "start", "TEST-4"),
+            ("subtask.db_begin", "finish", "TEST-4"),
+        ])
+        failure = next(e for e in events if e["phase"] == "subtask.sync" and e.get("jira_key") == "TEST-4"
+                       and e["event"] == "finish")
+        self.assertEqual(failure["exception_type"], "ValueError")
+        self.assertGreaterEqual(failure["elapsed_seconds"], 0)
 
         self.assertEqual(report["discovered"], {"subtasks": 2, "standard_imported_tasks": 1})
         self.assertEqual(report["summary"], {"processed": 2, "changed": 0, "with_warnings": 0, "failed": 1})
