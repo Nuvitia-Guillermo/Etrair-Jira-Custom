@@ -1,6 +1,6 @@
-# Etrair Jira–Codebeamer Customization
+# Etrair Jira-Codebeamer Customization
 
-Repository for the Etrair Jira–Codebeamer customization.
+Repository for the Etrair Jira-Codebeamer customization.
 
 ## TEST synchronization pilot
 
@@ -25,6 +25,14 @@ For a project-wide TEST run, double-click `Run Full Sync.cmd` or run `& .\Test-P
 The project-wide TEST run has the same field mappings and attachment limit as the pilot. Jira issue lifecycle status handling, the project mapping editor and scheduling are separate increments.
 
 Each full run also writes `reports\full-sync-<run-id>.timings.jsonl` as it progresses. The log records UTC start and finish events for console progress, PostgreSQL item records, and API operations. If the run appears stalled, inspect the last start event without a corresponding finish to see what the process was doing. The summary and JSON report include elapsed seconds.
+
+### TEST audit journal
+
+Apply [the audit migration](migrations/001_audit_journal.sql) to the pilot database using a role that can create tables and views and reference `pilot_run`. For a fresh database, apply `schema.sql` first. The migration adds the journal without changing existing runs or attachment ownership. Then run `& .\Test-Pilot.ps1 -FullSync -Audit` or `& .\Test-Pilot.ps1 -Sync -Audit`. The direct Python equivalent adds `--audit` to a synchronization command.
+
+For a completed or interrupted run, inspect `sync_audit_event` by `run_id` and `event_id`. Query `sync_unresolved_write` for remote writes that started without a confirmed result. Investigate those entries against Codebeamer before manually repeating a write. The audit journal stores request outcomes without credentials, payloads, or attachment content.
+
+To exercise the migration against PostgreSQL, set `ETRAIR_AUDIT_TEST_DSN` to a **disposable TEST database** and run `python -m unittest -v test_sync_audit`. The test uses and removes a uniquely named temporary schema.
 
 The pilot web panel runs with `python pilot_widget.py` and listens on loopback. Set `ETRAIR_PILOT_CONFIG` to the local JSON path, `ETRAIR_WIDGET_ORIGIN` to the externally visible HTTPS origin, and `ETRAIR_GATEWAY_SECRET` to the credential shared with the internal gateway. Expose both widget routes through a gateway that enforces the Codebeamer page's project access, strips any client-supplied gateway header, and injects its own `X-Etrair-Gateway` header. The TEST CLI can exercise the same sync before the gateway is configured.
 

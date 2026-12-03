@@ -4,6 +4,9 @@ param(
     [switch]$Sync,
     [Parameter(Mandatory, ParameterSetName = 'Full')]
     [switch]$FullSync,
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Full')]
+    [switch]$Audit,
     [Parameter(Mandatory, ParameterSetName = 'Save')]
     [switch]$SaveCredentials
 )
@@ -11,6 +14,9 @@ param(
 $ErrorActionPreference = 'Stop'
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     throw 'This launcher requires Windows.'
+}
+if ($Audit -and -not ($Sync -or $FullSync)) {
+    throw '-Audit requires -Sync or -FullSync.'
 }
 $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 $pilot = Join-Path $PSScriptRoot 'pilot.py'
@@ -79,6 +85,7 @@ if ($Sync -or $FullSync) {
     $pilotArguments += '--preflight'
 }
 if ($FullSync) { $pilotArguments += '--full' }
+if ($Audit) { $pilotArguments += '--audit' }
 $previous = @{}
 try {
     foreach ($name in $values.Keys) {

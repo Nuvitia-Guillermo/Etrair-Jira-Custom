@@ -11,6 +11,8 @@ import sys
 from time import monotonic, sleep
 from urllib.parse import quote, urlsplit
 
+from sync_audit import AuditJournal, AuditUnavailable, NO_AUDIT
+
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
 
@@ -92,6 +94,7 @@ def endpoint(value):
 
 class Services:
     timing = NO_TIMING
+    audit = NO_AUDIT
 
     def __init__(self, cfg):
         import requests
@@ -109,12 +112,13 @@ class Services:
 
     def issue(self, key, fields):
         with self.timing.measure("jira.issue", method="GET") as timing:
-            response = self.jira.get(self.jira_url + "/rest/api/3/issue/" + quote(str(key), safe=""),
-                                     params={"fields": ",".join(fields)}, timeout=(10, 60),
-                                     allow_redirects=False)
-            timing["status"] = response.status_code
-        self.require_success(response)
-        return response.json()
+            with self.audit.record("jira.issue", service="jira", method="GET", resource=str(key)) as audit:
+                response = self.jira.get(self.jira_url + "/rest/api/3/issue/" + quote(str(key), safe=""),
+                                         params={"fields": ",".join(fields)}, timeout=(10, 60),
+                                         allow_redirects=False)
+                timing["status"] = audit["status"] = response.status_code
+                self.require_success(response)
+                return response.json()
 
     def project_issues(self, cfg):
         project = cfg["project"]
@@ -129,11 +133,12 @@ class Services:
         tokens = set()
         while True:
             with self.timing.measure("jira.search", method="POST") as timing:
-                response = self.jira.post(self.jira_url + "/rest/api/3/search/jql", json=query,
-                                          timeout=(10, 60), allow_redirects=False)
-                timing["status"] = response.status_code
-            self.require_success(response)
-            page = response.json()
+                with self.audit.record("jira.search", service="jira", method="POST", resource=project) as audit:
+                    response = self.jira.post(self.jira_url + "/rest/api/3/search/jql", json=query,
+                                              timeout=(10, 60), allow_redirects=False)
+                    timing["status"] = audit["status"] = response.status_code
+                    self.require_success(response)
+                    page = response.json()
             for issue in page["issues"]:
                 identity = int(issue["id"])
                 fields = issue["fields"]
@@ -156,7 +161,8 @@ class Services:
         if not 200 <= response.status_code < 300:
             raise ValueError(f"Unexpected HTTP response {response.status_code}")
 
-    def call(self, method, path, **kwargs):
+    def call(self, method, path, *, action="codebeamer.request", **kwargs):
+        mutating = method in {"POST", "PUT", "PATCH", "DELETE"}
         for attempt in range(3):
             if self.cb_request_interval:
                 delay = self.next_cb_request - monotonic()
@@ -164,11 +170,15 @@ class Services:
                     with self.timing.measure("codebeamer.pacing"):
                         sleep(delay)
             with self.timing.measure("codebeamer.request", method=method, attempt=attempt + 1) as timing:
-                if self.cb_request_interval:
-                    self.next_cb_request = monotonic() + self.cb_request_interval
-                response = self.cb.request(method, self.cb_url + path, timeout=(10, 120),
-                                           allow_redirects=False, **kwargs)
-                timing["status"] = response.status_code
+                with self.audit.record(action, service="codebeamer", method=method,
+                                       resource=path, mutating=mutating) as audit:
+                    if self.cb_request_interval:
+                        self.next_cb_request = monotonic() + self.cb_request_interval
+                    response = self.cb.request(method, self.cb_url + path, timeout=(10, 120),
+                                               allow_redirects=False, **kwargs)
+                    timing["status"] = audit["status"] = response.status_code
+                    if 200 <= response.status_code < 300:
+                        return response.json() if response.content else None
             if response.status_code != 429 or method != "GET" or attempt == 2:
                 break
             retry_after = response.headers.get("Retry-After")
@@ -176,9 +186,10 @@ class Services:
             if delay > 30:
                 break
             with self.timing.measure("codebeamer.retry_wait", status=429):
-                sleep(max(1, delay))
+                with self.audit.record("codebeamer.retry_wait", service="codebeamer", method=method,
+                                       resource=path):
+                    sleep(max(1, delay))
         self.require_success(response)
-        return response.json() if response.content else None
 
     def pages(self, path, records, **filters):
         seen = set()
@@ -282,21 +293,23 @@ class Services:
         if not filename or any(c in filename for c in "/\\\r\n\x00"):
             raise ValueError("Invalid Jira attachment filename")
         with self.timing.measure("jira.attachment_download", method="GET", expected_bytes=size) as timing:
-            with self.jira.get(self.jira_url + "/rest/api/3/attachment/content/" + source,
-                               params={"redirect": "false"}, stream=True, timeout=(10, 120),
-                               allow_redirects=False) as response:
-                timing["status"] = response.status_code
-                self.require_success(response)
-                content = bytearray()
-                for chunk in response.iter_content(chunk_size=65536):
-                    if len(content) + len(chunk) > size:
-                        raise ValueError("Attachment response exceeds declared Jira size")
-                    content.extend(chunk)
-                timing["received_bytes"] = len(content)
+            with self.audit.record("jira.attachment_download", service="jira", method="GET",
+                                   resource=source) as audit:
+                with self.jira.get(self.jira_url + "/rest/api/3/attachment/content/" + source,
+                                   params={"redirect": "false"}, stream=True, timeout=(10, 120),
+                                   allow_redirects=False) as response:
+                    timing["status"] = audit["status"] = response.status_code
+                    self.require_success(response)
+                    content = bytearray()
+                    for chunk in response.iter_content(chunk_size=65536):
+                        if len(content) + len(chunk) > size:
+                            raise ValueError("Attachment response exceeds declared Jira size")
+                        content.extend(chunk)
+                    timing["received_bytes"] = len(content)
         if len(content) != size:
             raise ValueError("Attachment byte count does not match Jira metadata")
         files = {"attachments": (filename, bytes(content), attachment.get("mimeType") or "application/octet-stream")}
-        result = self.call("POST", f"/items/{item}/attachments", files=files)
+        result = self.call("POST", f"/items/{item}/attachments", action="codebeamer.attachment_upload", files=files)
         uploaded = result["attachments"] if isinstance(result, dict) else result
         if len(uploaded) != 1:
             raise ValueError("Expected one uploaded attachment in the Codebeamer response")
@@ -315,7 +328,7 @@ def reconcile_subject(api, item, parent_id, cfg, report):
     if len(current) > 1:
         raise ValueError("Multiple current subjects require review before replacing the managed link")
     references = [{"id": x, "type": "TrackerItemReference"} for x in desired]
-    api.call("PUT", f"/items/{item['id']}/fields", json={"fieldValues": [{
+    api.call("PUT", f"/items/{item['id']}/fields", action="codebeamer.parent_link", json={"fieldValues": [{
         "fieldId": cfg["subject_field"], "type": "ChoiceFieldValue",
         "values": references}]})
     item["subjects"] = references
@@ -369,15 +382,19 @@ def reconcile_files(api, state, item, attachments, report, *, jira_key=None):
             state.remember(item, key, target)
             names.add(attachment["filename"])
             report["changes"].append(f"Imported Jira attachment {key}")
+        except AuditUnavailable:
+            raise
         except Exception as exc:
             report["warnings"].append(f"Attachment {key}: {exc}")
     for key in owned.keys() - sources.keys():
         try:
             target = owned[key]
             if target in existing:
-                api.call("DELETE", f"{path}/{target}")
+                api.call("DELETE", f"{path}/{target}", action="codebeamer.attachment_remove")
             state.removed(item, key)
             report["changes"].append(f"Removed imported attachment {key}")
+        except AuditUnavailable:
+            raise
         except Exception as exc:
             report["warnings"].append(f"Attachment {key} removal: {exc}")
 
@@ -410,7 +427,7 @@ def sync(cfg, api, state, report, *, child=None, reconcile_task_link=True):
         if not api.matches_identity(item, trackers["subtask"], ids["subtask"], issue_id):
             raise ValueError(f"Previously synchronized item {known_id} no longer matches Jira ID {issue_id}")
     if item is None:
-        item = api.call("POST", f"/trackers/{trackers['subtask']}/items",
+        item = api.call("POST", f"/trackers/{trackers['subtask']}/items", action="codebeamer.subtask_create",
                         json={"name": fields["summary"], "customFields": desired})
         report["cb_item"] = item["id"]
         report["changes"].append(f"Created sub-task {item['id']}")
@@ -423,7 +440,8 @@ def sync(cfg, api, state, report, *, child=None, reconcile_task_link=True):
         if item["name"] != fields["summary"]:
             changed.append(field(cfg["summary_field"], "TextFieldValue", fields["summary"]))
         if changed:
-            api.call("PUT", f"/items/{item['id']}/fields", json={"fieldValues": changed})
+            api.call("PUT", f"/items/{item['id']}/fields", action="codebeamer.subtask_update",
+                     json={"fieldValues": changed})
             report["changes"].append(f"Updated fields on {item['id']}")
     report["cb_item"] = item["id"]
     try:
@@ -440,16 +458,20 @@ def sync(cfg, api, state, report, *, child=None, reconcile_task_link=True):
                 reconcile_subject(api, item, task["id"], cfg, report)
                 if reconcile_task_link:
                     reconcile_task(api, task, task_id, cfg, report)
+    except AuditUnavailable:
+        raise
     except Exception as exc:
         report["warnings"].append(f"Hierarchy: {exc}")
     try:
         reconcile_files(api, state, item["id"], fields["attachment"], report,
                         jira_key=key if not reconcile_task_link else None)
+    except AuditUnavailable:
+        raise
     except Exception as exc:
         report["warnings"].append(f"Attachments: {exc}")
 
 
-def sync_project(cfg, api, state, report, *, timing=NO_TIMING):
+def sync_project(cfg, api, state, report, *, timing=NO_TIMING, audit=NO_AUDIT):
     with timing.measure("project.jira_discovery"):
         issues = api.project_issues(cfg)
     with timing.measure("project.codebeamer_inventory"):
@@ -468,7 +490,10 @@ def sync_project(cfg, api, state, report, *, timing=NO_TIMING):
         for issue in linked_tasks:
             task_id = str(issue["id"])
             try:
-                reconcile_task(api, tasks[task_id], task_id, cfg, report)
+                with audit.issue(issue["key"], task_id):
+                    reconcile_task(api, tasks[task_id], task_id, cfg, report)
+            except AuditUnavailable:
+                raise
             except Exception as exc:
                 report["warnings"].append(f"{issue['key']} hierarchy: {exc}")
 
@@ -482,8 +507,13 @@ def sync_project(cfg, api, state, report, *, timing=NO_TIMING):
             begin["item_run_id"] = item_run_id
         item_report = {"run_id": item_run_id, "project_run_id": report["run_id"], "changes": [], "warnings": []}
         try:
-            with timing.measure("subtask.sync", jira_key=key, item_run_id=item_run_id):
+            with timing.measure("subtask.sync", jira_key=key, item_run_id=item_run_id), audit.issue(key, str(child["id"])):
                 sync(cfg, api, state, item_report, child=child, reconcile_task_link=False)
+        except AuditUnavailable as exc:
+            item_report["error"] = str(exc)
+            state.finish(item_run_id, item_report)
+            report["items"].append(item_report)
+            raise
         except Exception as exc:
             item_report["error"] = str(exc)
         with timing.measure("subtask.db_finish", jira_key=key, item_run_id=item_run_id):
@@ -497,7 +527,7 @@ def sync_project(cfg, api, state, report, *, timing=NO_TIMING):
     }
 
 
-def run(config_path, *, full=False):
+def run(config_path, *, full=False, audited=False):
     from pilot_state import project_state
     cfg = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
     trackers = cfg["trackers"]
@@ -522,15 +552,22 @@ def run(config_path, *, full=False):
             timing_path = Path(config_path).resolve().parent / "reports" / f"full-sync-{report['run_id']}.timings.jsonl"
         with TimingLog(timing_path) as timing:
             api.timing = timing
+            audit = AuditJournal(state.db, report["run_id"]) if audited else NO_AUDIT
+            api.audit = audit
             try:
                 if full:
                     report.update(project=cfg["project"], mode="full")
-                with timing.measure("project.verify_fields"):
-                    api.verify_fields(cfg)
-                if full:
-                    sync_project(cfg, api, state, report, timing=timing)
-                else:
-                    sync(cfg, api, state, report)
+                with audit.record("sync.full" if full else "sync.single") as outcome:
+                    with timing.measure("project.verify_fields"):
+                        api.verify_fields(cfg)
+                    if full:
+                        sync_project(cfg, api, state, report, timing=timing, audit=audit)
+                    else:
+                        with audit.issue(cfg["issue"]):
+                            sync(cfg, api, state, report)
+                    summary = report.get("summary", {})
+                    if report["warnings"] or summary.get("with_warnings") or summary.get("failed"):
+                        outcome["outcome"] = "partial"
             except Exception as exc:
                 report["error"] = str(exc)
         if full:
@@ -565,12 +602,15 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--preflight", action="store_true", help="Check Codebeamer fields and Jira issue without writes")
     modes.add_argument("--full", action="store_true", help="Sync all sub-tasks for the configured TEST project")
+    parser.add_argument("--audit", action="store_true", help="Persist remote request audit events in the migrated PostgreSQL database")
     args = parser.parse_args()
+    if args.preflight and args.audit:
+        parser.error("--audit requires a synchronization run")
     use_windows_trust_store()
     if args.preflight:
         print(json.dumps(preflight(args.config), indent=2))
         raise SystemExit(0)
-    report = run(args.config, full=args.full)
+    report = run(args.config, full=args.full, audited=args.audit)
     if args.full:
         directory = Path(args.config).resolve().parent / "reports"
         directory.mkdir(exist_ok=True)
