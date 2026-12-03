@@ -1,6 +1,6 @@
-# Etrair Jira-Codebeamer Customization
+# Etrair Jira–Codebeamer Customization
 
-Repository for the Etrair Jira-Codebeamer customization.
+Repository for the Etrair Jira–Codebeamer customization.
 
 ## TEST synchronization pilot
 
