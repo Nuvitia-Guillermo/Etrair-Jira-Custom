@@ -27,7 +27,7 @@ The initial migration adds the journal to the pilot database. The CLI enables it
 1. A durable attempt with an absent or uncertain outcome marks a write for investigation. The journal cannot make a Jira or Codebeamer call and a PostgreSQL update atomic.
 2. Before replay, verify the target. For a created item, look up the numeric Jira ID in the configured tracker and recover the same Codebeamer ID. A duplicate match requires review. For a field or link write, compare the authoritative target state with the intended change.
 3. For an attachment, reconcile with recorded ownership. If the upload succeeded but ownership was never saved, verify the attachment before adopting it. A same-name attachment alone cannot establish ownership. Expose ambiguous files for operator resolution and retain the original audit trail.
-4. Persist the recovery decision against the original operation and record the actor and evidence used. Until recovery is wired into the engine, use the unresolved-write view during TEST investigation. The pilot retains its existing safeguards around identity, ownership, and retries.
+4. Persist automated verification against the original operation in `sync_write_resolution`. Migration 002 supports recovery of verified subtasks and prevents replay of unresolved creates and uploads. The follow-up operator workflow will record the reviewer and evidence when a person resolves an ambiguous operation. Use the unresolved-write view during TEST investigation.
 
 ## Validation and release
 

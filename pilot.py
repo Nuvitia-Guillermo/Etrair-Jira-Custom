@@ -161,7 +161,7 @@ class Services:
         if not 200 <= response.status_code < 300:
             raise ValueError(f"Unexpected HTTP response {response.status_code}")
 
-    def call(self, method, path, *, action="codebeamer.request", **kwargs):
+    def call(self, method, path, *, action="codebeamer.request", audit_resource=None, **kwargs):
         mutating = method in {"POST", "PUT", "PATCH", "DELETE"}
         for attempt in range(3):
             if self.cb_request_interval:
@@ -171,7 +171,7 @@ class Services:
                         sleep(delay)
             with self.timing.measure("codebeamer.request", method=method, attempt=attempt + 1) as timing:
                 with self.audit.record(action, service="codebeamer", method=method,
-                                       resource=path, mutating=mutating) as audit:
+                                       resource=audit_resource or path, mutating=mutating) as audit:
                     if self.cb_request_interval:
                         self.next_cb_request = monotonic() + self.cb_request_interval
                     response = self.cb.request(method, self.cb_url + path, timeout=(10, 120),
@@ -309,7 +309,8 @@ class Services:
         if len(content) != size:
             raise ValueError("Attachment byte count does not match Jira metadata")
         files = {"attachments": (filename, bytes(content), attachment.get("mimeType") or "application/octet-stream")}
-        result = self.call("POST", f"/items/{item}/attachments", action="codebeamer.attachment_upload", files=files)
+        result = self.call("POST", f"/items/{item}/attachments", action="codebeamer.attachment_upload",
+                           audit_resource=f"jira-file:{source}/cb-item:{item}", files=files)
         uploaded = result["attachments"] if isinstance(result, dict) else result
         if len(uploaded) != 1:
             raise ValueError("Expected one uploaded attachment in the Codebeamer response")
@@ -372,14 +373,20 @@ def reconcile_files(api, state, item, attachments, report, *, jira_key=None):
     path = f"/items/{item}/attachments"
     existing = {v["id"]: v for v in api.pages(path, "attachments")}
     names = {v["name"] for v in existing.values()}
+    persistent_identity = getattr(state, "persistent_identity", False)
     for key, attachment in sources.items():
         try:
             if owned.get(key) in existing:
                 continue
+            if persistent_identity:
+                state.guard_create("codebeamer.attachment_upload", f"jira-file:{key}/cb-item:{item}")
             if attachment["filename"] in names:
                 raise ValueError("A file with this name exists without a matching ownership record")
             target = api.upload(item, attachment)
-            state.remember(item, key, target)
+            if persistent_identity:
+                state.remember(item, key, target, run_id=report.get("project_run_id", report["run_id"]))
+            else:
+                state.remember(item, key, target)
             names.add(attachment["filename"])
             report["changes"].append(f"Imported Jira attachment {key}")
         except AuditUnavailable:
@@ -419,7 +426,9 @@ def sync(cfg, api, state, report, *, child=None, reconcile_task_link=True):
             raise ValueError(f"{source} requires a text value")
         desired.append(field(target, "TextFieldValue", value))
 
-    known_id = state.known_item(key)
+    persistent_identity = getattr(state, "persistent_identity", False)
+    tracker = trackers["subtask"]
+    known_id = state.verified_item(issue_id, tracker) if persistent_identity else state.known_item(key)
     if known_id is None:
         item = api.lookup(trackers["subtask"], ids["subtask"], issue_id)
     else:
@@ -427,7 +436,11 @@ def sync(cfg, api, state, report, *, child=None, reconcile_task_link=True):
         if not api.matches_identity(item, trackers["subtask"], ids["subtask"], issue_id):
             raise ValueError(f"Previously synchronized item {known_id} no longer matches Jira ID {issue_id}")
     if item is None:
-        item = api.call("POST", f"/trackers/{trackers['subtask']}/items", action="codebeamer.subtask_create",
+        audit_resource = f"jira-issue:{issue_id}/cb-tracker:{tracker}"
+        if persistent_identity:
+            state.guard_create("codebeamer.subtask_create", audit_resource)
+        item = api.call("POST", f"/trackers/{tracker}/items", action="codebeamer.subtask_create",
+                        audit_resource=audit_resource,
                         json={"name": fields["summary"], "customFields": desired})
         report["cb_item"] = item["id"]
         report["changes"].append(f"Created sub-task {item['id']}")
@@ -444,6 +457,8 @@ def sync(cfg, api, state, report, *, child=None, reconcile_task_link=True):
                      json={"fieldValues": changed})
             report["changes"].append(f"Updated fields on {item['id']}")
     report["cb_item"] = item["id"]
+    if persistent_identity:
+        state.confirm_item(issue_id, tracker, item["id"], report.get("project_run_id", report["run_id"]))
     try:
         if "parent" not in fields:
             report["warnings"].append("Sub-task parent information unavailable")
@@ -544,7 +559,7 @@ def run(config_path, *, full=False, audited=False):
     if full:
         api.cb_request_interval = 1.1
     scope = api.jira_url + "|" + cfg["project"] + "|" + api.cb_url
-    with project_state(scope) as state:
+    with project_state(scope, persistent_identity=audited) as state:
         started = monotonic()
         report = {"run_id": state.begin(), "changes": [], "warnings": []}
         timing_path = None
@@ -558,6 +573,8 @@ def run(config_path, *, full=False, audited=False):
                 if full:
                     report.update(project=cfg["project"], mode="full")
                 with audit.record("sync.full" if full else "sync.single") as outcome:
+                    if audited:
+                        state.verify_identity_schema()
                     with timing.measure("project.verify_fields"):
                         api.verify_fields(cfg)
                     if full:

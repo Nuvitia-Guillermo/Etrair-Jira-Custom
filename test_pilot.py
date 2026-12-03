@@ -105,6 +105,37 @@ class PilotTests(unittest.TestCase):
         self.assertFalse(self.execute()["changes"])
         self.assertNotIn(call(3, 27, 30), self.api.lookup.call_args_list)
 
+    def test_persistent_identity_reuses_item_after_jira_key_change(self):
+        self.execute()
+        self.api.persistent_identity = True
+        self.api.verified_item = Mock(return_value=13)
+        self.api.confirm_item = Mock()
+        self.api.known_item = Mock(side_effect=AssertionError("Mutable Jira key must not be used"))
+        self.api.child["key"] = "TEST-99"
+        report = {"run_id": 25, "changes": [], "warnings": []}
+        sync(CFG, self.api, self.api, report, child=self.api.child)
+
+        self.api.verified_item.assert_called_once_with(30, 3)
+        self.api.confirm_item.assert_called_once_with(30, 3, 13, 25)
+        self.assertEqual(report["cb_item"], 13)
+        self.assertEqual(report["changes"], ["Updated fields on 13"])
+
+    def test_unsettled_attachment_does_not_repeat_upload(self):
+        self.api.persistent_identity = True
+        self.api.verified_item = Mock(return_value=None)
+        self.api.confirm_item = Mock()
+
+        def guard(action, resource):
+            if action == "codebeamer.attachment_upload":
+                raise ValueError(f"Unsettled write for {resource}")
+
+        self.api.guard_create = Mock(side_effect=guard)
+        report = {"run_id": 25, "changes": [], "warnings": []}
+        sync(CFG, self.api, self.api, report, child=self.api.child)
+        self.assertEqual(report["cb_item"], 13)
+        self.assertNotIn("upload", self.api.writes)
+        self.assertEqual(report["warnings"], ["Attachment 50: Unsettled write for jira-file:50/cb-item:13"])
+
     def test_rate_limited_read_retries_without_replaying_writes(self):
         limited = Mock(status_code=429, headers={"Retry-After": "3"})
         success = Mock(status_code=200, content=b"{}")
