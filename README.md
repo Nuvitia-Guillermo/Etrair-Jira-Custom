@@ -2,9 +2,35 @@
 
 Repository for the Etrair Jira–Codebeamer customization.
 
-## Project status
+## TEST synchronization pilot
 
-The integration flow, API interactions, and widget behavior are still in analysis and design. Record and agree on those decisions before implementation begins. This repository currently contains project governance only; implementation scope has not been committed.
+The pilot reconciles one configured Jira Cloud sub-task against Codebeamer. It resolves the standard-imported Task and Epic by Jira ID, updates both hierarchy links, and synchronizes attachments independently. The [design decision](docs/decisions/0001-first-sync.md) records the first increment's scope.
+
+1. Install the service dependencies with `python -m pip install -r requirements.txt`.
+2. Apply [schema.sql](schema.sql) to the separate TEST PostgreSQL database using the database administrator's normal workflow.
+3. Copy [pilot.example.json](pilot.example.json) to `pilot.local.json`. Set the TEST URLs, Jira project and sub-task key, and the three tracker and field IDs. The `text_fields` object maps Jira text field IDs to Codebeamer custom text field IDs. The Task and Epic tracker items must already exist through standard import.
+4. Provide `ETRAIR_JIRA_USER`, `ETRAIR_JIRA_TOKEN`, `ETRAIR_CB_USER`, `ETRAIR_CB_PASSWORD` and `ETRAIR_PG_DSN` via the TEST service environment. Use the approved Jira Admin service account and keep credentials outside the repository.
+5. Run `python pilot.py pilot.local.json`. Compare the item IDs, both references, attachment content and run reports after two consecutive runs. Exit code 0 indicates success, 2 indicates warnings, and 1 indicates an item sync error.
+
+The pilot checks the configured field definitions against the target Codebeamer instance before writing items. Confirm tracker IDs against the intended TEST project even when the field definitions match.
+
+On Windows, the CLI and widget use the Windows certificate store. Run `& .\Test-Pilot.ps1` from the pilot directory to check the field definitions and read the Jira issue without writing to any service. The launcher expects the virtual environment under `.venv`.
+
+Run `& .\Test-Pilot.ps1 -SaveCredentials` on the pilot VM to enter the Codebeamer login, Jira email and API token, and PostgreSQL pilot password. This creates the Git-ignored `pilot.credentials.local.json` with passwords and token encrypted using Windows DPAPI. Only the same Windows account on the same VM can use the file. Repeat the command to rotate credentials. Without this file, the launcher prompts for the credentials required for the selected operation.
+
+Run `& .\Test-Pilot.ps1 -Sync` after the preflight to reconcile the configured TEST issue. The launcher targets the local `etrair_jira_pilot` database on port 5432 as role `etrair_jira_pilot`. Use the direct Python command above for other database settings.
+
+For a project-wide TEST run, double-click `Run Full Sync.cmd` or run `& .\Test-Pilot.ps1 -FullSync`. Confirm that `pilot.local.json` contains the intended TEST project and trackers before launching. The run discovers all visible Jira sub-tasks in the configured project, reconciles existing standard-imported Task links, and synchronizes sub-task identity, summary, configured text fields, hierarchy and attachments. It saves a full JSON report to `reports\full-sync-<run-id>.json`. A run can take several minutes because Codebeamer requests are paced. A process that already holds the project's database lock prevents a second run.
+
+The project-wide TEST run has the same field mappings and attachment limit as the pilot. Jira issue lifecycle status handling, the project mapping editor and scheduling are separate increments.
+
+Each full run also writes `reports\full-sync-<run-id>.timings.jsonl` as it progresses. The log records UTC start and finish events for console progress, PostgreSQL item records, and API operations. If the run appears stalled, inspect the last start event without a corresponding finish to see what the process was doing. The summary and JSON report include elapsed seconds.
+
+The pilot web panel runs with `python pilot_widget.py` and listens on loopback. Set `ETRAIR_PILOT_CONFIG` to the local JSON path, `ETRAIR_WIDGET_ORIGIN` to the externally visible HTTPS origin, and `ETRAIR_GATEWAY_SECRET` to the credential shared with the internal gateway. Expose both widget routes through a gateway that enforces the Codebeamer page's project access, strips any client-supplied gateway header, and injects its own `X-Etrair-Gateway` header. The TEST CLI can exercise the same sync before the gateway is configured.
+
+The pilot caps individual attachments at 25 MiB. A filename collision with an unregistered Codebeamer attachment generates a warning for manual review. This includes an interrupted upload where Codebeamer saved the file before PostgreSQL recorded its ID.
+
+Run the local fixture tests with `python -m unittest -v`.
 
 ## Development workflow
 
@@ -16,7 +42,3 @@ The integration flow, API interactions, and widget behavior are still in analysi
 6. Create a version tag when a release is ready.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for branch, commit, and version conventions. See [CHANGELOG.md](CHANGELOG.md) for release notes.
-
-## Current baseline
-
-No integration code or release has been created yet.

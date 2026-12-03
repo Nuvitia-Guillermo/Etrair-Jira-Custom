@@ -34,3 +34,9 @@ temp/
 Thumbs.db
 .vscode/
 .idea/
+
+# Jira–Codebeamer pilot
+pilot.local.json
+pilot.credentials.local.json
+pilot.credentials.local.json.*.tmp
+reports/
