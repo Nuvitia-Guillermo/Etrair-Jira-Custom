@@ -11,6 +11,7 @@ import sys
 from time import monotonic, sleep
 from urllib.parse import quote, urlsplit
 
+from import_scope import ImportScope
 from sync_audit import AuditJournal, AuditUnavailable, NO_AUDIT
 
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
@@ -486,17 +487,28 @@ def sync(cfg, api, state, report, *, child=None, reconcile_task_link=True):
         report["warnings"].append(f"Attachments: {exc}")
 
 
-def sync_project(cfg, api, state, report, *, timing=NO_TIMING, audit=NO_AUDIT):
+def discover_scope(cfg, api, *, timing=NO_TIMING):
+    scope = ImportScope.from_config(cfg)
     with timing.measure("project.jira_discovery"):
         issues = api.project_issues(cfg)
+        subtasks, undetermined = scope.select(issues, project_key=cfg["project"], task_parent=api.task_parent)
     with timing.measure("project.codebeamer_inventory"):
         api.prepare_indexes(cfg)
-    subtasks = [issue for issue in issues if issue["fields"]["issuetype"]["subtask"]]
-    if not subtasks:
-        raise ValueError("Jira search returned no sub-tasks for the configured TEST project")
     tasks = api.item_indexes[cfg["trackers"]["task"]]
-    linked_tasks = [issue for issue in issues if str(issue["id"]) in tasks
-                    and not issue["fields"]["issuetype"]["subtask"]]
+    parent_ids = {str(parent["id"]) for issue in subtasks
+                  if (parent := issue["fields"].get("parent")) and "id" in parent}
+    linked_tasks = [issue for issue in issues
+                    if str(issue["id"]) in tasks and not issue["fields"]["issuetype"]["subtask"]
+                    and (not scope.restricted or str(issue["id"]) in parent_ids)]
+    return subtasks, tasks, linked_tasks, undetermined
+
+
+def sync_project(cfg, api, state, report, *, timing=NO_TIMING, audit=NO_AUDIT):
+    subtasks, tasks, linked_tasks, undetermined = discover_scope(cfg, api, timing=timing)
+    if not subtasks and "import_scope" not in cfg:
+        raise ValueError("Jira search returned no sub-tasks for the configured TEST project")
+    if undetermined:
+        report["warnings"].append(f"Parent scope could not be determined for {undetermined} sub-task(s)")
     # Search results can omit fields. Fetch Jira tasks by ID before changing their links.
     report["discovered"] = {"subtasks": len(subtasks), "standard_imported_tasks": len(linked_tasks)}
     print(f"Checking {len(linked_tasks)} imported Task links and {len(subtasks)} sub-tasks",
@@ -542,9 +554,25 @@ def sync_project(cfg, api, state, report, *, timing=NO_TIMING, audit=NO_AUDIT):
     }
 
 
+def preview_scope(config_path):
+    cfg = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
+    api = Services(cfg)
+    api.verify_fields(cfg)
+    subtasks, tasks, linked_tasks, undetermined = discover_scope(cfg, api)
+    pending = sum(not issue["fields"].get("parent")
+                  or str(issue["fields"]["parent"].get("id")) not in tasks for issue in subtasks)
+    return {"project": cfg["project"], "matching_subtasks": len(subtasks),
+            "target_tracker_id": cfg["trackers"]["subtask"], "pending_parent_tasks": pending,
+            "scope_undetermined": undetermined, "standard_imported_tasks_to_check": len(linked_tasks)}
+
+
 def run(config_path, *, full=False, audited=False):
     from pilot_state import project_state
     cfg = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
+    if "import_scope" in cfg:
+        ImportScope.from_config(cfg)
+        if not full:
+            raise ValueError("Use a full project run to apply the saved import scope")
     trackers = cfg["trackers"]
     tracker_ids = [trackers[t] for t in ("epic", "task", "subtask")]
     if any(type(t) is not int or t <= 0 for t in tracker_ids) or len(set(tracker_ids)) != 3:
@@ -618,14 +646,19 @@ if __name__ == "__main__":
     parser.add_argument("config")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--preflight", action="store_true", help="Check Codebeamer fields and Jira issue without writes")
-    modes.add_argument("--full", action="store_true", help="Sync all sub-tasks for the configured TEST project")
+    modes.add_argument("--full", action="store_true", help="Sync the saved TEST project scope")
+    modes.add_argument("--preview-scope", action="store_true",
+                       help="Preview matching sub-tasks and pending Task links without writes")
     parser.add_argument("--audit", action="store_true", help="Persist remote request audit events in the migrated PostgreSQL database")
     args = parser.parse_args()
-    if args.preflight and args.audit:
+    if (args.preflight or args.preview_scope) and args.audit:
         parser.error("--audit requires a synchronization run")
     use_windows_trust_store()
     if args.preflight:
         print(json.dumps(preflight(args.config), indent=2))
+        raise SystemExit(0)
+    if args.preview_scope:
+        print(json.dumps(preview_scope(args.config), indent=2))
         raise SystemExit(0)
     report = run(args.config, full=args.full, audited=args.audit)
     if args.full:

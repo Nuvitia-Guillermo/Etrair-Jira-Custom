@@ -22,6 +22,22 @@ Run `& .\Test-Pilot.ps1 -Sync` after the preflight to reconcile the configured T
 
 For a project-wide TEST run, double-click `Run Full Sync.cmd` or run `& .\Test-Pilot.ps1 -FullSync`. Confirm that `pilot.local.json` contains the intended TEST project and trackers before launching. The run discovers all visible Jira sub-tasks in the configured project, reconciles existing standard-imported Task links, and synchronizes sub-task identity, summary, configured text fields, hierarchy and attachments. It saves a full JSON report to `reports\full-sync-<run-id>.json`. A run can take several minutes because Codebeamer requests are paced. A process that already holds the project's database lock prevents a second run.
 
+### Previewing a Jira project import scope
+
+Use the optional `import_scope` block in `pilot.local.json` to choose Jira subtask type IDs, a parent Task or Epic, or both. The `project` key still controls which Jira project is searched. Supplying `jira_project_id` validates that the search still resolves to the intended project identity. Omit `subtask_type_ids` to include all subtask types, or omit `parent` to cover the full Jira project for those types.
+
+```json
+{
+  "import_scope": {
+    "jira_project_id": "10010",
+    "subtask_type_ids": ["10003"],
+    "parent": {"kind": "epic", "jira_issue_id": "10123"}
+  }
+}
+```
+
+Run `& .\Test-Pilot.ps1 -PreviewScope` to see the matching subtask count, destination tracker ID, and pending parent links before running `-FullSync`. An unreadable parent is reported separately from a confirmed match. A restricted scope reconciles Task → Epic links for the matching subtasks' parent Tasks. The CLI uses these settings until the Codebeamer configuration widget is available.
+
 The project-wide TEST run has the same field mappings and attachment limit as the pilot. Jira issue lifecycle status handling, the project mapping editor and scheduling are separate increments.
 
 Each full run also writes `reports\full-sync-<run-id>.timings.jsonl` as it progresses. The log records UTC start and finish events for console progress, PostgreSQL item records, and API operations. If the run appears stalled, inspect the last start event without a corresponding finish to see what the process was doing. The summary and JSON report include elapsed seconds.
