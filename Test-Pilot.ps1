@@ -4,6 +4,8 @@ param(
     [switch]$Sync,
     [Parameter(Mandatory, ParameterSetName = 'Full')]
     [switch]$FullSync,
+    [Parameter(Mandatory, ParameterSetName = 'Preview')]
+    [switch]$PreviewScope,
     [Parameter(ParameterSetName = 'Run')]
     [Parameter(ParameterSetName = 'Full')]
     [switch]$Audit,
@@ -81,6 +83,8 @@ $pilotArguments = @($pilot, $config)
 if ($Sync -or $FullSync) {
     $values['ETRAIR_PG_DSN'] = 'host=127.0.0.1 port=5432 dbname=etrair_jira_pilot user=etrair_jira_pilot connect_timeout=10'
     $values['PGPASSWORD'] = $pg.GetNetworkCredential().Password
+} elseif ($PreviewScope) {
+    $pilotArguments += '--preview-scope'
 } else {
     $pilotArguments += '--preflight'
 }
