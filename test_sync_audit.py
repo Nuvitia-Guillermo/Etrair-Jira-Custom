@@ -73,9 +73,10 @@ class AuditMigrationTest(unittest.TestCase):
     def test_additive_migration_and_unresolved_write_view(self):
         import psycopg
         from psycopg import sql
+        from pilot_state import State
 
         root = Path(__file__).resolve().parent
-        migration = (root / "migrations/001_audit_journal.sql").read_text(encoding="utf-8")
+        migrations = [path.read_text(encoding="utf-8") for path in sorted((root / "migrations").glob("*.sql"))]
         schema = sql.Identifier(f"audit_test_{uuid4().hex}")
         with psycopg.connect(os.environ["ETRAIR_AUDIT_TEST_DSN"], autocommit=True) as db:
             db.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
@@ -86,20 +87,50 @@ class AuditMigrationTest(unittest.TestCase):
                                     "('test', '{\"prior\": true}') RETURNING id").fetchone()[0]
                 db.execute("INSERT INTO pilot_attachment (scope, item, jira_file, cb_file) "
                            "VALUES ('test', 5, '7', 9)")
-                db.execute(migration)
+                for migration in migrations:
+                    db.execute(migration)
                 journal = AuditJournal(db, run_id)
                 with journal.record("codebeamer.subtask_create", mutating=True) as outcome:
                     outcome["status"] = 201
                 with self.assertRaises(KeyboardInterrupt):
                     with journal.record("codebeamer.attachment_upload", mutating=True):
                         raise KeyboardInterrupt
-                db.execute(migration)
+                for migration in migrations:
+                    db.execute(migration)
                 self.assertEqual(db.execute("SELECT report FROM pilot_run WHERE id=%s", (run_id,)).fetchone(),
                                  ({"prior": True},))
                 self.assertEqual(db.execute("SELECT jira_file, cb_file FROM pilot_attachment").fetchall(),
                                  [("7", 9)])
                 self.assertEqual(db.execute("SELECT action, outcome FROM sync_unresolved_write").fetchall(),
                                  [("codebeamer.attachment_upload", None)])
+
+                state = State(db, "test", persistent_identity=True)
+                state.verify_identity_schema()
+                item_resource = "jira-issue:300/cb-tracker:3"
+                attachment_resource = "jira-file:8/cb-item:5"
+                with journal.record("codebeamer.subtask_create", mutating=True, resource=item_resource) as outcome:
+                    outcome["status"] = 201
+                with journal.record("codebeamer.attachment_upload", mutating=True, resource=attachment_resource) as outcome:
+                    outcome["status"] = 201
+
+                with self.assertRaisesRegex(ValueError, "Verify the earlier"):
+                    state.guard_create("codebeamer.subtask_create", item_resource)
+                with self.assertRaisesRegex(ValueError, "Verify the earlier"):
+                    state.guard_create("codebeamer.attachment_upload", attachment_resource)
+                State(db, "other", persistent_identity=True).guard_create("codebeamer.subtask_create", item_resource)
+                recovery = state.begin()
+                state.confirm_item(300, 3, 5, recovery)
+                state.confirm_item(300, 3, 5, recovery)
+                state.remember(5, "8", 10, run_id=recovery)
+
+                self.assertEqual(state.verified_item(300, 3), 5)
+                self.assertEqual(state.files(5), {"7": 9, "8": 10})
+                self.assertEqual(db.execute("SELECT verified_target_id FROM sync_write_resolution "
+                                            "ORDER BY verified_target_id").fetchall(), [(5,), (10,)])
+                state.guard_create("codebeamer.subtask_create", item_resource)
+                state.guard_create("codebeamer.attachment_upload", attachment_resource)
+                with self.assertRaisesRegex(ValueError, "Conflicting Codebeamer item"):
+                    state.confirm_item(300, 3, 6, recovery)
             finally:
                 db.execute("ROLLBACK")
                 db.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(schema))

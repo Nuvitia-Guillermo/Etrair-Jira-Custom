@@ -28,9 +28,9 @@ Each full run also writes `reports\full-sync-<run-id>.timings.jsonl` as it progr
 
 ### TEST audit journal
 
-Apply [the audit migration](migrations/001_audit_journal.sql) to the pilot database using a role that can create tables and views and reference `pilot_run`. For a fresh database, apply `schema.sql` first. The migration adds the journal without changing existing runs or attachment ownership. Then run `& .\Test-Pilot.ps1 -FullSync -Audit` or `& .\Test-Pilot.ps1 -Sync -Audit`. The direct Python equivalent adds `--audit` to a synchronization command.
+Apply [001 · Audit journal](migrations/001_audit_journal.sql) and [002 · Verified identities](migrations/002_verified_identity.sql) in that order to the pilot database. Use the role that owns the pilot tables and can create tables and views. For a fresh database, apply `schema.sql` first. An existing pilot database keeps its runs and attachment ownership. Then run `& .\Test-Pilot.ps1 -FullSync -Audit` or `& .\Test-Pilot.ps1 -Sync -Audit`. The direct Python equivalent adds `--audit` to a synchronization command.
 
-For a completed or interrupted run, inspect `sync_audit_event` by `run_id` and `event_id`. Query `sync_unresolved_write` for remote writes that started without a confirmed result. Investigate those entries against Codebeamer before manually repeating a write. The audit journal stores request outcomes without credentials, payloads, or attachment content.
+For a completed or interrupted run, inspect `sync_audit_event` by `run_id` and `event_id`. Query `sync_unresolved_write` for writes whose result or local verification is outstanding. Audited runs reuse a subtask once the same Jira numeric ID is verified in the target tracker. If a previous create or upload is still unresolved, the runner holds a repeated create or upload for investigation. Verify an ambiguous attachment against Jira, the target item, and the ownership registry before clearing it for replay. A filename match alone is insufficient. The audit journal stores request outcomes without credentials, payloads, or attachment content.
 
 To exercise the migration against PostgreSQL, set `ETRAIR_AUDIT_TEST_DSN` to a **disposable TEST database** and run `python -m unittest -v test_sync_audit`. The test uses and removes a uniquely named temporary schema.
 
